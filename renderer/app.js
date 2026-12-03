@@ -1887,17 +1887,6 @@
 
   // Tiny local copies of tested helpers in src/hr-monitor.mjs (the renderer
   // cannot import ESM).
-  function rmssdOf(rrMs) {
-    var diffs = [];
-    for (var i = 1; i < rrMs.length; i++) {
-      var a = rrMs[i - 1], b = rrMs[i];
-      if (a > 250 && a < 2500 && b > 250 && b < 2500) diffs.push(b - a);
-    }
-    if (diffs.length < 3) return null;
-    var meanSq = diffs.reduce(function (x, d) { return x + d * d; }, 0) / diffs.length;
-    return Math.round(Math.sqrt(meanSq));
-  }
-
   function kjPerMinAt(bpm) {
     var m = state.heartRate && state.heartRate.model;
     if (!m || !isNum(m.intercept) || !isNum(m.slope) || !isNum(bpm)) return null;
@@ -1964,6 +1953,29 @@
     }
   }
 
+  // The HRV tile beside the live heart rate. Live RMSSD only when the strap's
+  // RR stream passes the quality gate in src/hr-monitor.mjs liveHrv; otherwise
+  // WHOOP's own overnight HRV for the newest day, labelled as such.
+  function hrvStatHTML() {
+    var label = null;
+    var value = null;
+    if (isNum(ble.rmssd)) {
+      label = 'Live HRV &middot; RMSSD';
+      value = ble.rmssd;
+    } else {
+      var newest = state.dateList && state.dateList[0];
+      var rec = newest && state.byDate && state.byDate.recovery ? state.byDate.recovery[newest] : null;
+      if (rec && isNum(rec.hrv)) {
+        label = 'HRV &middot; overnight';
+        value = fmt(rec.hrv);
+      }
+    }
+    if (label == null) return '';
+    return '<div class="hr-stat"><span class="hr-stat-label">' + label + '</span>' +
+      '<span class="hr-stat-value" style="color:' + C.sleep + '">' + value +
+      '<span class="unit">ms</span></span></div>';
+  }
+
   function profileMaxHr() {
     return (state.data && state.data.profile && state.data.profile.maxHr) || null;
   }
@@ -1976,7 +1988,9 @@
     var prevAt = ble.lastAt;
     var prevBattery = ble.info && ble.info.battery;
     ble.status = live.status || 'off';
-    ble.rmssd = isNum(live.rmssd) ? live.rmssd : ble.rmssd;
+    // Main sends null when the RR stream is too noisy for an honest RMSSD;
+    // that must clear the number, not leave the last one on screen.
+    ble.rmssd = isNum(live.rmssd) ? live.rmssd : null;
     if (live.info) ble.info = live.info;
     var batteryChanged = !!(ble.info && isNum(ble.info.battery) && ble.info.battery !== prevBattery);
 
@@ -2311,11 +2325,7 @@
             '<span class="hr-stat-value">' + fmt(hr.measured.rangeBpm.lo) + '&ndash;' +
             fmt(hr.measured.rangeBpm.hi) + '</span></div>'
           : '') +
-        (isNum(ble.rmssd)
-          ? '<div class="hr-stat"><span class="hr-stat-label">Live HRV &middot; RMSSD</span>' +
-            '<span class="hr-stat-value" style="color:' + C.sleep + '">' + ble.rmssd +
-            '<span class="unit">ms</span></span></div>'
-          : '') +
+        hrvStatHTML() +
         '</div>' +
         '</div>';
     } else {
@@ -2434,7 +2444,9 @@
       if (isNum(infoSrc.battery)) infoBits.push('battery ' + infoSrc.battery + '%');
       if (infoSrc.firmware) infoBits.push('fw ' + escapeHTML(infoSrc.firmware));
       if (infoSrc.rrSupported != null) {
-        infoBits.push(infoSrc.rrSupported ? 'RR intervals: yes (live HRV on)' : 'RR intervals: not broadcast');
+        infoBits.push(!infoSrc.rrSupported ? 'RR intervals: not broadcast'
+          : isNum(ble.rmssd) ? 'RR intervals: clean (live HRV on)'
+          : 'RR intervals: too noisy for live HRV');
       }
       if (infoBits.length) strapInfoLine = '<p class="hr-foot hr-strap-info">' + infoBits.join(' &middot; ') + '</p>';
     }

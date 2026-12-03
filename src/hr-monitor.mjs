@@ -89,6 +89,76 @@ export function rmssd(rrMs) {
   return Math.round(Math.sqrt(meanSq));
 }
 
+// Live HRV from the strap's Heart Rate Measurement broadcast.
+//
+// The WHOOP 5.0 broadcast is a poor RR source: on a 3-minute resting capture
+// only about 1 in 3 notifications carried RR at all, the RR it did send
+// covered under half the elapsed time, and two thirds of the intervals were
+// split or merged beats (325 ms and 2100+ ms at 60 bpm). Naively differencing
+// that stream gave RMSSD near 700 ms, an order of magnitude too high.
+//
+// So the RMSSD here only differences intervals that are truly consecutive and
+// clean, and it refuses to answer (null) unless the window holds enough of
+// them. A blank is accurate; a filtered guess from a broken stream is not.
+//
+// notes: [{ at: msEpoch, bpm, rr: [ms, ...] | undefined }], oldest first, one
+// per notification (notifications without RR included: they break the chain).
+export const LIVE_HRV = {
+  windowMs: 5 * 60000,  // look-back window
+  maxGapMs: 1600,       // a longer silence between notifications breaks the chain
+  bpmTol: 0.25,         // beat must be within 25% of the strap's own bpm
+  succTol: 0.2,         // and within 20% of the previous clean beat
+  minPairs: 30,         // clean successive differences needed for an answer
+  minCoverage: 0.8,     // RR must account for 80% of the elapsed time
+  maxArtifactRate: 0.2, // at most 20% of intervals rejected
+  minSpanMs: 60000,     // and the window must span at least a minute
+};
+
+export function liveHrv(notes, now = Date.now(), opts = {}) {
+  const o = { ...LIVE_HRV, ...opts };
+  const empty = { rmssd: null, pairs: 0, coverage: 0, artifactRate: null, beats: 0 };
+  const win = (notes || []).filter((n) => n && Number.isFinite(n.at) && n.at > now - o.windowMs && n.at <= now);
+  if (win.length < 2) return empty;
+
+  const diffs = [];
+  let beats = 0;
+  let rejected = 0;
+  let rrSum = 0;
+  let prev = null;   // last clean beat in an unbroken chain
+  let prevAt = null;
+  for (const n of win) {
+    const rr = Array.isArray(n.rr) ? n.rr.filter(Number.isFinite) : [];
+    if (!rr.length || (prevAt != null && n.at - prevAt > o.maxGapMs)) prev = null;
+    prevAt = n.at;
+    const expected = Number.isFinite(n.bpm) && n.bpm > 0 ? 60000 / n.bpm : null;
+    for (const x of rr) {
+      beats += 1;
+      rrSum += x;
+      const okAbs = x >= 300 && x <= 2000;
+      const okBpm = expected == null || Math.abs(x - expected) <= o.bpmTol * expected;
+      const okSucc = prev == null || Math.abs(x - prev) <= o.succTol * prev;
+      if (!(okAbs && okBpm && okSucc)) {
+        rejected += 1;
+        prev = null;
+        continue;
+      }
+      if (prev != null) diffs.push(x - prev);
+      prev = x;
+    }
+  }
+
+  const span = win[win.length - 1].at - win[0].at;
+  const coverage = span > 0 ? rrSum / span : 0;
+  const artifactRate = beats ? rejected / beats : null;
+  const out = { rmssd: null, pairs: diffs.length, coverage, artifactRate, beats };
+  if (span < o.minSpanMs) return out;
+  if (diffs.length < o.minPairs) return out;
+  if (coverage < o.minCoverage) return out;
+  if (artifactRate == null || artifactRate > o.maxArtifactRate) return out;
+  out.rmssd = Math.round(Math.sqrt(diffs.reduce((s, d) => s + d * d, 0) / diffs.length));
+  return out;
+}
+
 // Inverse of the personal energy model: bpm -> kJ/min. Used to turn a live
 // measured heart rate into a calorie burn rate.
 export function invertEnergyModel(bpm, model) {
@@ -494,6 +564,6 @@ export async function initHrMonitor({ dataDir } = {}) {
 export default {
   initHrMonitor, deriveIntervals, workoutPoints, buildSeries,
   calibrationPoints, fitEnergyModel, estimateBpm,
-  rmssd, invertEnergyModel, approxStrain, bucketMeasured, mergeDayPoints,
+  rmssd, liveHrv, LIVE_HRV, invertEnergyModel, approxStrain, bucketMeasured, mergeDayPoints,
   RETENTION_DAYS,
 };

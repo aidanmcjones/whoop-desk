@@ -68,6 +68,7 @@ if (!gotLock) {
   let refreshInFlight = null;
   let autoRefreshTimer = null;
   let hrStore = null;
+  let hrMonitorMod = null; // src/hr-monitor.mjs, once loaded
   let hrTimer = null;
   let morningTimer = null;
   let backfillRunning = false;
@@ -467,8 +468,9 @@ if (!gotLock) {
     status: 'starting',
     bpm: null,
     lastAt: 0,
-    rr: [], // recent RR intervals in seconds, for HRV
-    rmssd: null,
+    hrvNotes: [], // recent notifications { at, bpm, rr: ms[] }, for live HRV
+    sawRr: false,  // the strap has broadcast RR intervals at least once
+    rmssd: null,   // quality-gated; null when the RR stream is too noisy
     info: null,
     battery: null,
     deviceId: null,
@@ -504,17 +506,16 @@ if (!gotLock) {
     }
   }
 
-  function rmssdOf(intervals) {
-    if (!Array.isArray(intervals) || intervals.length < 3) return null;
-    let sum = 0;
-    let n = 0;
-    for (let i = 1; i < intervals.length; i += 1) {
-      const diff = (intervals[i] - intervals[i - 1]) * 1000;
-      sum += diff * diff;
-      n += 1;
+  // Live HRV uses the tested, quality-gated liveHrv in src/hr-monitor.mjs.
+  // It is loaded before the bridge starts; until then there is no HRV.
+  function updateLiveHrv(at) {
+    if (!hrMonitorMod || !hrMonitorMod.liveHrv) {
+      strapLive.rmssd = null;
+      return;
     }
-    if (!n) return null;
-    return Math.round(Math.sqrt(sum / n));
+    const cutoff = at - hrMonitorMod.LIVE_HRV.windowMs;
+    while (strapLive.hrvNotes.length && strapLive.hrvNotes[0].at <= cutoff) strapLive.hrvNotes.shift();
+    strapLive.rmssd = hrMonitorMod.liveHrv(strapLive.hrvNotes, at).rmssd;
   }
 
   function handleStrapEvent(event) {
@@ -523,7 +524,7 @@ if (!gotLock) {
         strapLive.status = event.v;
         if (event.v !== 'connected') {
           strapLive.bpm = null;
-          strapLive.rr = [];
+          strapLive.hrvNotes = [];
           strapLive.rmssd = null;
         }
         pushStrap();
@@ -542,11 +543,17 @@ if (!gotLock) {
         strapLive.status = 'connected';
         strapLive.bpm = Math.round(bpm);
         strapLive.lastAt = at;
-        if (Array.isArray(event.rr) && event.rr.length) {
-          strapLive.rr.push(...event.rr);
-          if (strapLive.rr.length > 150) strapLive.rr = strapLive.rr.slice(-150);
-          strapLive.rmssd = rmssdOf(strapLive.rr);
+        // Every notification is kept, RR or not: one without RR means beats
+        // went unreported, which must break the chain of successive intervals.
+        const rrMs = Array.isArray(event.rr)
+          ? event.rr.map(Number).filter(Number.isFinite).map((s) => s * 1000)
+          : [];
+        if (rrMs.length && !strapLive.sawRr) {
+          strapLive.sawRr = true;
+          saveStrapInfo();
         }
+        strapLive.hrvNotes.push({ at, bpm, rr: rrMs.length ? rrMs : undefined });
+        updateLiveHrv(at);
         recordBeat(bpm, at);
         strapPending.push({ t: new Date(at).toISOString(), bpm: Math.round(bpm) });
         pushStrap();
@@ -584,7 +591,7 @@ if (!gotLock) {
       ...(strapLive.info || {}),
       name: strapLive.deviceName || undefined,
       deviceId: strapLive.deviceId || undefined,
-      rrSupported: strapLive.rmssd != null || undefined,
+      rrSupported: strapLive.sawRr || undefined,
       seenAt: new Date().toISOString(),
     };
     hrStore.setStrapInfo(info).catch((err) => console.error('setStrapInfo failed:', err));
@@ -1207,6 +1214,7 @@ if (!gotLock) {
     historyMod.initHistory({ dataDir });
 
     const hrMod = await loadHrMonitor();
+    hrMonitorMod = hrMod;
     hrStore = await hrMod.initHrMonitor({ dataDir });
 
     if (isIpcCheck) {
