@@ -2264,9 +2264,540 @@
     return d.toLocaleTimeString(undefined, opts);
   }
 
+  /* ---------------- heart-rate time-scale chart ---------------- */
+
+  // The chart's range/zoom/follow state lives here, not in the DOM: the card is
+  // rebuilt every ~2 s while strap beats arrive. Listeners are delegated on
+  // #view-health (hrBind) and the card is never rebuilt mid-drag.
+  var HR_LS_PRESET = 'whoopdesk.hr.preset';
+  var HR_PRESETS = [
+    { k: '5m', ms: 5 * 60000 }, { k: '15m', ms: 15 * 60000 }, { k: '1h', ms: 3600000 },
+    { k: '6h', ms: 6 * 3600000 }, { k: '24h', ms: 86400000 }, { k: '7d', ms: 7 * 86400000 },
+    { k: '30d', ms: 30 * 86400000 }, { k: '1y', ms: 365 * 86400000 },
+  ];
+  var HR_MIN_SPAN = 10000;
+  var HR_MAX_SPAN = 400 * 86400000;
+  var HR_CYCLE_SPAN = 300 * 86400000; // buckets would be >= 1 day: use WHOOP cycles
+  var HR_MAX_POINTS = 600;
+  var HR_BUCKETS = [1, 2, 5, 10, 15, 30].map(function (s) { return s * 1000; })
+    .concat([1, 2, 5, 10, 15, 30].map(function (m) { return m * 60000; }))
+    .concat([1, 2, 3, 6, 12].map(function (h) { return h * 3600000; }), [86400000]);
+
+  var hrr = {
+    preset: '1h', custom: false, spanMs: 3600000, toMs: null, following: true,
+    data: null, busy: false, again: false, dragging: false, fetchedAt: 0,
+    fetchTimer: null, drawRaf: 0, padL: 48, plotW: 800, bound: false,
+  };
+  (function () {
+    var saved = lsGet(HR_LS_PRESET, '1h');
+    var p = HR_PRESETS.filter(function (x) { return x.k === saved; })[0] || HR_PRESETS[2];
+    hrr.preset = p.k;
+    hrr.spanMs = p.ms;
+  })();
+
+  function hrView() {
+    var now = Date.now();
+    var to = hrr.following ? now : hrr.toMs;
+    return { from: to - hrr.spanMs, to: to };
+  }
+
+  function hrSetView(from, to) {
+    var now = Date.now();
+    var span = clamp(to - from, HR_MIN_SPAN, HR_MAX_SPAN);
+    if (to >= now) { hrr.following = true; hrr.toMs = null; }
+    else { hrr.following = false; hrr.toMs = to; }
+    hrr.spanMs = span;
+  }
+
+  function hrBucketFor(span, maxPoints) {
+    for (var i = 0; i < HR_BUCKETS.length; i++) {
+      if (span / HR_BUCKETS[i] <= maxPoints) return HR_BUCKETS[i];
+    }
+    return HR_BUCKETS[HR_BUCKETS.length - 1];
+  }
+
+  // Stand-in when the bridge has no getHeartRateRange yet.
+  function hrMockRange(q) {
+    var span = q.toMs - q.fromMs;
+    var b = hrBucketFor(span, q.maxPoints || HR_MAX_POINTS);
+    var start = Math.max(q.fromMs, Date.now() - 3 * 86400000);
+    var out = [];
+    for (var t = Math.ceil(start / b) * b; t < q.toMs; t += b) {
+      if (Math.floor(t / (b * 120)) % 7 === 3) continue; // a gap, so breaks show
+      var avg = 68 + 14 * Math.sin(t / 5400000) + 5 * Math.sin(t / 61000);
+      out.push({ t: t, avg: Number(avg.toFixed(1)), min: Number((avg - (b > 1000 ? 5 : 0)).toFixed(1)),
+        max: Number((avg + (b > 1000 ? 7 : 0)).toFixed(1)), n: 1 });
+    }
+    return {
+      fromMs: q.fromMs, toMs: q.toMs, bucketMs: b,
+      available: { measuredFromMs: Date.now() - 3 * 86400000, estimatedFromMs: null, rawFromMs: Date.now() - 3 * 86400000 },
+      measured: out, estimated: [],
+    };
+  }
+
+  function hrCycleData(v) {
+    var measured = [], first = null;
+    state.dateList.forEach(function (ds) {
+      var c = state.byDate.cycle[ds];
+      if (!c || !isNum(c.avgHr)) return;
+      var p = ds.split('-');
+      var t = new Date(+p[0], +p[1] - 1, +p[2]).getTime();
+      if (first == null || t < first) first = t;
+      if (t + 86400000 >= v.from && t <= v.to) {
+        measured.push({ t: t, avg: c.avgHr, min: c.avgHr, max: isNum(c.maxHr) ? c.maxHr : c.avgHr, n: 1 });
+      }
+    });
+    measured.sort(function (a, b) { return a.t - b.t; });
+    return {
+      mode: 'cycle',
+      res: { bucketMs: 86400000, available: { measuredFromMs: first, rawFromMs: first },
+        measured: measured, estimated: [] },
+    };
+  }
+
+  function hrFetch(viewChange) {
+    var v = hrView();
+    if (v.to - v.from > HR_CYCLE_SPAN) {
+      hrr.data = hrCycleData(v);
+      hrr.fetchedAt = Date.now();
+      hrDraw(); hrChrome();
+      return;
+    }
+    if (hrr.busy) { if (viewChange) hrr.again = true; return; }
+    hrr.busy = true;
+    hrr.again = false;
+    callApi('getHeartRateRange',
+      [{ fromMs: Math.round(v.from), toMs: Math.round(v.to), maxPoints: HR_MAX_POINTS }],
+      hrMockRange
+    ).then(function (res) {
+      hrr.busy = false;
+      if (hrr.again) { hrr.again = false; hrFetch(true); return; } // view moved: drop stale
+      if (res && !res.error) hrr.data = { mode: 'strap', res: res };
+      else if (!hrr.data) hrr.data = { mode: 'strap', res: null, error: true };
+      hrr.fetchedAt = Date.now();
+      hrDraw(); hrChrome();
+    });
+  }
+
+  function hrScheduleFetch(ms) {
+    clearTimeout(hrr.fetchTimer);
+    hrr.fetchTimer = setTimeout(function () { hrFetch(true); }, ms);
+  }
+
+  function hrRedrawSoon() {
+    if (hrr.drawRaf) return;
+    hrr.drawRaf = requestAnimationFrame(function () {
+      hrr.drawRaf = 0;
+      hrDraw(); hrChrome();
+    });
+  }
+
+  function hrSetPreset(k) {
+    var p = HR_PRESETS.filter(function (x) { return x.k === k; })[0];
+    if (!p) return false;
+    hrr.preset = k; hrr.custom = false; hrr.spanMs = p.ms;
+    hrr.following = true; hrr.toMs = null;
+    lsSet(HR_LS_PRESET, k);
+    hrFetch(true); hrDraw(); hrChrome();
+    return true;
+  }
+
+  function hrZoomAt(factor, frac) {
+    var v = hrView();
+    var span = v.to - v.from;
+    var ns = clamp(span * factor, HR_MIN_SPAN, HR_MAX_SPAN);
+    var from = v.from + frac * span - frac * ns;
+    hrr.custom = true;
+    hrSetView(from, from + ns);
+    hrRedrawSoon();
+    hrScheduleFetch(160);
+  }
+
+  function hrPanBy(dt) {
+    var v = hrView();
+    hrSetView(v.from + dt, v.to + dt);
+    hrRedrawSoon();
+  }
+
+  /* ----- formatting ----- */
+
+  function hrDur(ms) {
+    if (ms < 60000) return Math.round(ms / 1000) + ' s';
+    if (ms < 3600000) return Number((ms / 60000).toFixed(ms < 600000 ? 1 : 0)) + ' min';
+    if (ms < 86400000) return Number((ms / 3600000).toFixed(1)) + ' h';
+    return Number((ms / 86400000).toFixed(ms < 864000000 ? 1 : 0)) + ' d';
+  }
+
+  function hrRangeLabel(v) {
+    var span = v.to - v.from;
+    var opts = span <= 86400000 && new Date(v.from).getDate() === new Date(v.to).getDate()
+      ? { hour: 'numeric', minute: '2-digit' }
+      : span <= 7 * 86400000
+        ? { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }
+        : { month: 'short', day: 'numeric', year: span > 300 * 86400000 ? 'numeric' : undefined };
+    try {
+      return new Intl.DateTimeFormat(undefined, opts).formatRange(new Date(v.from), new Date(v.to));
+    } catch (e) {
+      var f = new Intl.DateTimeFormat(undefined, opts);
+      return f.format(new Date(v.from)) + ' – ' + f.format(new Date(v.to));
+    }
+  }
+
+  function hrTitleText() {
+    return (hrr.following ? 'last ' : '') + hrDur(hrr.spanMs) + (hrr.following ? '' : ' window');
+  }
+
+  function hrStartLabel(ms, span) {
+    var o = span < 2 * 86400000
+      ? { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }
+      : { month: 'short', day: 'numeric', year: span > 300 * 86400000 ? 'numeric' : undefined };
+    return new Date(ms).toLocaleString(undefined, o);
+  }
+
+  var HR_TICK_STEPS = [1e3, 2e3, 5e3, 10e3, 15e3, 30e3, 60e3, 120e3, 300e3, 600e3, 900e3, 1800e3,
+    3600e3, 7200e3, 10800e3, 21600e3, 43200e3, 86400e3, 172800e3, 604800e3, 1209600e3,
+    2592e6, 5184e6, 7776e6, 15552e6];
+
+  function hrTimeTicks(from, to, count) {
+    var span = to - from;
+    var step = HR_TICK_STEPS[HR_TICK_STEPS.length - 1];
+    for (var i = 0; i < HR_TICK_STEPS.length; i++) {
+      if (span / HR_TICK_STEPS[i] <= count) { step = HR_TICK_STEPS[i]; break; }
+    }
+    var out = [], d, t;
+    if (step < 86400e3) {
+      d = new Date(from); d.setHours(0, 0, 0, 0);
+      var base = d.getTime();
+      for (t = base + Math.ceil((from - base) / step) * step; t <= to; t += step) out.push(t);
+    } else if (step >= 2592e6) {
+      var months = Math.round(step / 2592e6);
+      d = new Date(from); d.setDate(1); d.setHours(0, 0, 0, 0);
+      if (d.getTime() < from) d.setMonth(d.getMonth() + 1);
+      while (d.getTime() <= to) { out.push(d.getTime()); d.setMonth(d.getMonth() + months); }
+    } else {
+      var days = Math.round(step / 86400e3);
+      d = new Date(from); d.setHours(0, 0, 0, 0);
+      if (d.getTime() < from) d.setDate(d.getDate() + 1);
+      while (d.getTime() <= to) { out.push(d.getTime()); d.setDate(d.getDate() + days); }
+    }
+    return { ticks: out, step: step };
+  }
+
+  function hrTickLabel(t, span, step) {
+    var d = new Date(t);
+    if (span < 600000) return d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit', second: '2-digit' });
+    if (span < 86400000) return d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+    if (span <= 7 * 86400000) {
+      return d.toLocaleString(undefined, step < 3600000
+        ? { weekday: 'short', hour: 'numeric', minute: '2-digit' }
+        : { weekday: 'short', hour: 'numeric' });
+    }
+    if (step >= 2592e6) return d.toLocaleDateString(undefined, { month: 'short', year: '2-digit' });
+    return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  }
+
+  /* ----- series + chart ----- */
+
+  function hrSeries(v) {
+    var d = hrr.data;
+    var res = d && d.res;
+    if (!res) return null;
+    var bucket = res.bucketMs || 1000;
+    var measured = (res.measured || []).slice();
+    // Live tail: the store lags the strap by up to ~15 s, so append buffered
+    // beats beyond the last stored bucket, deduped by bucket time.
+    if (d.mode === 'strap' && hrr.following && ble.buffer.length) {
+      var lastT = measured.length ? measured[measured.length - 1].t : -Infinity;
+      var acc = {}, order = [];
+      ble.buffer.forEach(function (p) {
+        var b = Math.floor(p[0] / bucket) * bucket;
+        if (b <= lastT || b + bucket < v.from) return;
+        var a = acc[b];
+        if (!a) { a = acc[b] = { t: b, sum: 0, min: Infinity, max: -Infinity, n: 0 }; order.push(b); }
+        a.sum += p[1]; a.n++;
+        if (p[1] < a.min) a.min = p[1];
+        if (p[1] > a.max) a.max = p[1];
+      });
+      order.forEach(function (b) {
+        var a = acc[b];
+        measured.push({ t: b, avg: a.sum / a.n, min: a.min, max: a.max, n: a.n });
+      });
+    }
+    var av = res.available || {};
+    var start = d.mode === 'cycle' ? av.measuredFromMs
+      : (bucket < 60000 && av.rawFromMs ? av.rawFromMs : av.measuredFromMs);
+    return {
+      mode: d.mode, bucket: bucket, measured: measured,
+      estimated: res.estimated || [], startMs: start,
+    };
+  }
+
+  function hrPath(pts) {
+    return 'M' + pts.map(function (p) { return p[0].toFixed(1) + ',' + p[1].toFixed(1); }).join(' L');
+  }
+
+  function hrChartSVG(w) {
+    var g = geom(w, 300);
+    hrr.padL = g.padL; hrr.plotW = g.plotW;
+    var v = hrView();
+    var span = v.to - v.from;
+    var s = hrSeries(v);
+    function xFor(t) { return g.padL + ((t - v.from) / span) * g.plotW; }
+
+    var measured = [], est = [];
+    if (s) {
+      measured = s.measured.filter(function (m) { return m.t + s.bucket >= v.from && m.t <= v.to; });
+      est = s.estimated.filter(function (e) { return e.t >= v.from - 60000 && e.t <= v.to + 60000; });
+    }
+
+    var lo = Infinity, hi = -Infinity;
+    measured.forEach(function (m) {
+      lo = Math.min(lo, isNum(m.min) ? m.min : m.avg); hi = Math.max(hi, isNum(m.max) ? m.max : m.avg);
+    });
+    est.forEach(function (e) { lo = Math.min(lo, e.bpm); hi = Math.max(hi, e.bpm); });
+    if (!(hi >= lo)) { lo = 50; hi = 110; }
+    var pad = (hi - lo) * 0.14 || 6;
+    var yMin = Math.max(0, lo - pad), yMax = hi + pad;
+    function yFor(val) {
+      return g.padT + g.plotH - ((clamp(val, yMin, yMax) - yMin) / (yMax - yMin)) * g.plotH;
+    }
+
+    var out = svgOpen(g.w, g.h) +
+      '<defs><clipPath id="hr-clip"><rect x="' + g.padL + '" y="' + g.padT + '" width="' + g.plotW +
+      '" height="' + g.plotH + '" /></clipPath></defs>' +
+      gridLayer(g, niceTicks(yMin, yMax, 4), yFor, function (t) { return fmt(t); });
+
+    // x axis
+    var tk = hrTimeTicks(v.from, v.to, Math.max(2, Math.floor(g.plotW / (span < 600000 ? 100 : 90))));
+    tk.ticks.forEach(function (t) {
+      var x = xFor(t);
+      if (x < g.padL - 1 || x > g.padL + g.plotW + 1) return;
+      out += '<line x1="' + x.toFixed(1) + '" y1="' + (g.padT + g.plotH) + '" x2="' + x.toFixed(1) +
+        '" y2="' + (g.padT + g.plotH + 4) + '" stroke="' + C.hairline + '" stroke-width="1" />' +
+        txt(x, g.h - 8, hrTickLabel(t, span, tk.step), { size: 10, fill: C.disabled });
+    });
+
+    out += '<g clip-path="url(#hr-clip)">';
+
+    // before stored data begins
+    if (s && s.startMs && s.startMs > v.from) {
+      var x1 = clamp(xFor(s.startMs), g.padL, g.padL + g.plotW);
+      out += '<rect x="' + g.padL + '" y="' + g.padT + '" width="' + (x1 - g.padL).toFixed(1) +
+        '" height="' + g.plotH + '" fill="#ffffff" opacity="0.04" />';
+      if (x1 < g.padL + g.plotW) {
+        out += '<line x1="' + x1.toFixed(1) + '" y1="' + g.padT + '" x2="' + x1.toFixed(1) + '" y2="' +
+          (g.padT + g.plotH) + '" stroke="' + C.disabled + '" stroke-width="1" stroke-dasharray="3,3" />';
+      }
+      if (x1 - g.padL > 150) {
+        out += txt((g.padL + x1) / 2, g.padT + 16, 'No strap data before ' + hrStartLabel(s.startMs, span),
+          { size: 10, weight: 600, fill: C.secondary });
+      }
+    }
+
+    if (s) {
+      var gap = s.bucket * 2.5;
+      var half = s.bucket > 1000 ? s.bucket / 2 : 0;
+      var segs = [], cur = [], prev = null;
+      measured.forEach(function (m) {
+        if (prev != null && m.t - prev > gap) { segs.push(cur); cur = []; }
+        cur.push(m); prev = m.t;
+      });
+      if (cur.length) segs.push(cur);
+
+      segs.forEach(function (seg) {
+        if (seg.length === 1) {
+          var m0 = seg[0], x0 = xFor(m0.t + half);
+          if (s.bucket > 1000) {
+            out += '<line x1="' + x0.toFixed(1) + '" y1="' + yFor(m0.max).toFixed(1) + '" x2="' + x0.toFixed(1) +
+              '" y2="' + yFor(m0.min).toFixed(1) + '" stroke="' + C.red + '" stroke-width="3" opacity="0.3" />';
+          }
+          out += '<circle cx="' + x0.toFixed(1) + '" cy="' + yFor(m0.avg).toFixed(1) + '" r="2.6" fill="' + C.red + '" />';
+          return;
+        }
+        if (s.bucket > 1000) {
+          var top = seg.map(function (m) { return [xFor(m.t + half), yFor(isNum(m.max) ? m.max : m.avg)]; });
+          var bot = seg.map(function (m) { return [xFor(m.t + half), yFor(isNum(m.min) ? m.min : m.avg)]; }).reverse();
+          out += '<path d="' + hrPath(top.concat(bot)) + ' Z" fill="' + C.red + '" opacity="0.14" />';
+        }
+        out += '<path d="' + hrPath(seg.map(function (m) { return [xFor(m.t + half), yFor(m.avg)]; })) +
+          '" fill="none" stroke="' + C.red + '" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />';
+      });
+
+      // estimated: dashed link + zone-colored dots
+      if (est.length) {
+        var deltas = [];
+        for (var i = 1; i < est.length; i++) deltas.push(est[i].t - est[i - 1].t);
+        deltas.sort(function (a, b) { return a - b; });
+        var egap = Math.max(s.bucket, deltas.length ? deltas[Math.floor(deltas.length / 2)] : 0) * 2.5;
+        var eseg = [], ecur = [];
+        est.forEach(function (e, idx) {
+          if (idx && e.t - est[idx - 1].t > egap) { eseg.push(ecur); ecur = []; }
+          ecur.push(e);
+        });
+        if (ecur.length) eseg.push(ecur);
+        var maxHr = profileMaxHr();
+        eseg.forEach(function (seg) {
+          if (seg.length > 1) {
+            out += '<path d="' + hrPath(seg.map(function (e) { return [xFor(e.t), yFor(e.bpm)]; })) +
+              '" fill="none" stroke="' + C.label + '" stroke-width="1.2" stroke-dasharray="4,3" opacity="0.7" />';
+          }
+        });
+        est.forEach(function (e) {
+          out += '<circle cx="' + xFor(e.t).toFixed(1) + '" cy="' + yFor(e.bpm).toFixed(1) + '" r="3.2" fill="' +
+            hrZoneFor(e.bpm, maxHr).color + '" stroke="' + C.surface + '" stroke-width="1.2" />';
+        });
+      }
+    }
+    out += '</g>';
+
+    if (!s) {
+      out += txt(g.padL + g.plotW / 2, g.padT + g.plotH / 2, hrr.data && hrr.data.error
+        ? 'Heart-rate history is unavailable' : 'Loading heart-rate history…', { size: 12, weight: 600, fill: C.secondary });
+    } else if (!measured.length && !est.length) {
+      out += txt(g.padL + g.plotW / 2, g.padT + g.plotH / 2 + 4, 'No heart-rate data in this range',
+        { size: 12, weight: 600, fill: C.secondary });
+    }
+    return out + '</svg>';
+  }
+
+  function hrDraw() {
+    var host = document.getElementById('hr-range-chart');
+    if (!host) return;
+    var w = Math.round(host.getBoundingClientRect().width) || 900;
+    host.innerHTML = hrChartSVG(w);
+  }
+
+  function hrControlsHTML() {
+    var chips = HR_PRESETS.map(function (p) {
+      return '<button type="button" class="hr-range-chip" data-hr-preset="' + p.k + '">' + p.k + '</button>';
+    }).join('');
+    return '<div class="hr-range-bar">' +
+      '<span class="hr-range-chips">' + chips + '</span>' +
+      '<span class="hr-range-zoom">' +
+      '<button type="button" class="hr-range-chip hr-range-sq" data-hr-zoom="out" aria-label="Zoom out" title="Zoom out">&minus;</button>' +
+      '<button type="button" class="hr-range-chip hr-range-sq" data-hr-zoom="in" aria-label="Zoom in" title="Zoom in">+</button>' +
+      '<button type="button" class="hr-range-chip hr-range-now" id="hr-range-now">Now</button>' +
+      '</span></div>' +
+      '<div class="hr-range-meta" id="hr-range-meta"></div>';
+  }
+
+  function hrFootText() {
+    var d = hrr.data, v = hrView(), span = v.to - v.from;
+    if (!d || !d.res) return d && d.error ? 'Stored heart-rate history is unavailable right now.' : '';
+    var s = hrSeries(v);
+    var parts = [];
+    if (d.mode === 'cycle') {
+      parts.push('Daily average heart rate from your WHOOP cycles; the band reaches up to each day&rsquo;s max.');
+    } else {
+      parts.push('Red line is measured by your strap' +
+        (s.bucket > 1000 ? ', with a band for the min&ndash;max in each ' + hrDur(s.bucket) + ' bucket' : '') + '.');
+      if (s.estimated.length) {
+        var m = state.heartRate && state.heartRate.model;
+        parts.push('Colored dots are estimated from energy burn' +
+          (m && isNum(m.n) ? ' (fitted to ' + fmtInt(m.n) + ' sessions, typical error &plusmn;' + fmt(m.rmse, 0) + ' bpm)' : '') + '.');
+      }
+      if (hrr.following) parts.push('Updating live.');
+    }
+    if (s.startMs && s.startMs > v.from) parts.push('No strap data before ' + hrStartLabel(s.startMs, span) + '.');
+    return parts.join(' ');
+  }
+
+  function hrChrome() {
+    var v = hrView();
+    var span = v.to - v.from;
+    var meta = document.getElementById('hr-range-meta');
+    var cycle = hrr.data && hrr.data.mode === 'cycle' && span > HR_CYCLE_SPAN;
+    if (meta) {
+      var bucket = cycle ? 86400000 : (hrr.data && hrr.data.res && hrr.data.res.bucketMs) || null;
+      meta.textContent = hrRangeLabel(v) + ' · ' + hrDur(span) +
+        (bucket ? ' · ' + hrDur(bucket) : '') + (cycle ? ' · daily avg · WHOOP' : '');
+    }
+    var title = document.getElementById('hr-range-title');
+    if (title) title.textContent = hrTitleText();
+    var foot = document.getElementById('hr-range-foot');
+    if (foot) foot.innerHTML = hrFootText();
+    document.querySelectorAll('#health-hr-card [data-hr-preset]').forEach(function (b) {
+      b.classList.toggle('active', !hrr.custom && b.getAttribute('data-hr-preset') === hrr.preset);
+    });
+    var now = document.getElementById('hr-range-now');
+    if (now) now.classList.toggle('on', hrr.following);
+  }
+
+  function hrBind(root) {
+    if (hrr.bound) return;
+    hrr.bound = true;
+
+    root.addEventListener('click', function (e) {
+      var chip = e.target.closest('[data-hr-preset]');
+      if (chip) { hrSetPreset(chip.getAttribute('data-hr-preset')); return; }
+      var z = e.target.closest('[data-hr-zoom]');
+      if (z) { hrZoomAt(z.getAttribute('data-hr-zoom') === 'in' ? 0.5 : 2, 0.5); return; }
+      if (e.target.closest('#hr-range-now')) {
+        hrr.following = true; hrr.toMs = null;
+        hrFetch(true); hrDraw(); hrChrome();
+      }
+    });
+
+    root.addEventListener('dblclick', function (e) {
+      if (e.target.closest('#hr-range-chart')) hrSetPreset(hrr.preset);
+    });
+
+    root.addEventListener('wheel', function (e) {
+      var host = e.target.closest('#hr-range-chart');
+      if (!host) return;
+      if (e.ctrlKey) {
+        e.preventDefault();
+        var rect = host.getBoundingClientRect();
+        var frac = clamp((e.clientX - rect.left - hrr.padL) / hrr.plotW, 0, 1);
+        hrZoomAt(Math.exp(clamp(e.deltaY * 0.01, -0.7, 0.7)), frac);
+      } else if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
+        e.preventDefault();
+        hrPanBy((e.deltaX / hrr.plotW) * hrr.spanMs);
+        hrScheduleFetch(160);
+      } // plain vertical wheel keeps scrolling the page
+    }, { passive: false });
+
+    root.addEventListener('pointerdown', function (e) {
+      if (e.button !== 0 || !e.target.closest('#hr-range-chart')) return;
+      var startX = e.clientX;
+      var v0 = hrView();
+      var span = v0.to - v0.from;
+      hrr.dragging = true;
+      var host = document.getElementById('hr-range-chart');
+      if (host) host.classList.add('dragging');
+      function move(ev) {
+        var dt = -((ev.clientX - startX) / hrr.plotW) * span;
+        hrSetView(v0.from + dt, v0.to + dt);
+        hrRedrawSoon();
+      }
+      function up() {
+        document.removeEventListener('pointermove', move);
+        document.removeEventListener('pointerup', up);
+        document.removeEventListener('pointercancel', up);
+        hrr.dragging = false;
+        var h = document.getElementById('hr-range-chart');
+        if (h) h.classList.remove('dragging');
+        hrFetch(true);
+      }
+      document.addEventListener('pointermove', move);
+      document.addEventListener('pointerup', up);
+      document.addEventListener('pointercancel', up);
+      e.preventDefault();
+    });
+
+    // Keep following: refresh every ~2 s while the right edge is "now".
+    setInterval(function () {
+      if (state.activeView === 'health' && hrr.following && !hrr.dragging && !document.hidden &&
+          Date.now() - hrr.fetchedAt >= 1500) hrFetch(false);
+    }, 2000);
+  }
+
+  window.__setHrRange = function (preset) { return hrSetPreset(preset); };
+
   function renderHeartRate(hr) {
     var el = document.getElementById('health-hr-card');
     if (!el) return;
+    if (hrr.dragging) return; // never rebuild the card mid-drag
 
     if (!hr || hr.error) {
       el.innerHTML =
@@ -2297,7 +2828,8 @@
       '</span></span>';
 
     var head =
-      '<div class="card-head hr-head"><span class="micro-label">Heart Rate &mdash; today</span>' +
+      '<div class="card-head hr-head"><span class="micro-label">Heart Rate &mdash; <span id="hr-range-title">' +
+      hrTitleText() + '</span></span>' +
       '<span class="hr-head-right">' +
       (noteHTML ? '<span class="card-head-note">' + noteHTML + '</span>' : '') +
       '<button type="button" id="hr-breathe-btn" class="hr-live-btn">Breathe</button>' +
@@ -2360,68 +2892,10 @@
       '</div>';
     }
 
-    var body;
-    var strip = ble.buffer.length >= 2 ? ble.buffer : null;
-    if (!strip && hr.measured && hr.measured.recent && hr.measured.recent.length >= 2) {
-      strip = hr.measured.recent.map(function (m) { return [new Date(m.t).getTime(), m.bpm]; });
-    }
-    if (strapOn && strip) {
-      // Live strip: the last ~20 minutes of truly measured beats.
-      var step = Math.max(1, Math.floor(strip.length / 480));
-      var sPts = strip.filter(function (_, i) { return i % step === 0; });
-      var sLabels = sPts.map(function (x) { return new Date(x[0]).toISOString(); });
-      var sVals = sPts.map(function (x) { return x[1]; });
-      body = chartSlot(function (w) {
-        return lineChartSVG({
-          width: w, height: 300, dates: sLabels, values: sVals,
-          color: C.red, lineColor: C.red,
-          fmtTick: function (t) { return fmt(t); },
-          xFormat: function (iso) { return hrClock(iso, true); },
-        });
-      }, 900) +
-      '<p class="hr-foot">Measured from your strap&rsquo;s Bluetooth heart-rate broadcast, about once a second. ' +
-      'Showing the last 20 minutes.</p>';
-    } else if (strapOn) {
-      body =
-        '<div class="hr-warmup">' +
-        '<p class="hr-warmup-title">Connected &mdash; waiting for the first beats</p>' +
-        '<p class="hr-warmup-body">The strip draws as broadcasts arrive, about one per second.</p>' +
-        '</div>';
-    } else if ((hr.dayPoints || pts).length >= 2) {
-      var dayPts = (hr.dayPoints && hr.dayPoints.length >= 2) ? hr.dayPoints : pts;
-      var anyMeasured = dayPts.some(function (p) { return p.source === 'measured'; });
-      var labels = dayPts.map(function (p) { return p.t; });
-      var values = dayPts.map(function (p) { return p.bpm; });
-      var avg = avgOf(values, 0);
-      body = chartSlot(function (w) {
-        return lineChartSVG({
-          width: w, height: 300, dates: labels, values: values, avg: avg,
-          color: C.red, lineColor: C.red,
-          dotColors: dayPts.map(function (p) {
-            return p.source === 'measured' ? '#ffffff' : hrZoneFor(p.bpm, maxHr).color;
-          }),
-          fmtTick: function (t) { return fmt(t); },
-          xFormat: hrClock,
-        });
-      }, 900) +
-      (anyMeasured
-        ? '<p class="hr-foot">White dots are measured by your strap; colored dots are estimated from energy burn.</p>'
-        : '');
-    } else {
-      body =
-        '<div class="hr-warmup">' +
-        '<p class="hr-warmup-title">Building today&rsquo;s line</p>' +
-        '<p class="hr-warmup-body">WHOOP&rsquo;s API publishes no live heart-rate feed. Whoop+ reads your ' +
-        'in-progress day every ' + fmtInt(hr.sampleEverySeconds || 30) + ' second' +
-        (hr.sampleEverySeconds === 1 ? '' : 's') + ' and estimates heart rate ' +
-        'from the energy burned between readings, using a model fitted to your own workout history' +
-        (hr.model && isNum(hr.model.n) ? ' (' + fmtInt(hr.model.n) + ' sessions, &plusmn;' + fmt(hr.model.rmse, 0) + ' bpm)' : '') +
-        '. The line starts once two readings with new data have arrived.</p>' +
-        '<p class="hr-warmup-count">' + fmtInt(hr.sampleCount) + ' reading' +
-        (hr.sampleCount === 1 ? '' : 's') + ' so far' +
-        (hr.lastSampleAt ? ', last at ' + hrClock(hr.lastSampleAt) : '') + '</p>' +
-        '</div>';
-    }
+    var body =
+      hrControlsHTML() +
+      '<div id="hr-range-chart" class="hr-range-chart"></div>' +
+      '<p class="hr-foot" id="hr-range-foot"></p>';
 
     var acts = (hr.activities || []).length
       ? '<div class="hr-activities">' +
@@ -2433,12 +2907,6 @@
             (isNum(a.maxBpm) ? ' &middot; max ' + fmt(a.maxBpm) : '') + ' bpm</span>';
         }).join('') +
         '</div>'
-      : '';
-
-    var foot = (pts.length >= 2 && hr.model)
-      ? '<p class="hr-foot">Line is estimated from energy burn, fitted to ' + fmtInt(hr.model.n) +
-        ' of your own sessions (R&sup2; ' + fmt(hr.model.r2, 2) + ', typical error &plusmn;' +
-        fmt(hr.model.rmse, 0) + ' bpm). Day average, day max and activity figures are measured by WHOOP.</p>'
       : '';
 
     var infoSrc = ble.info || hr.strapInfo;
@@ -2464,8 +2932,11 @@
       bleNote = '<p class="hr-foot">Scanning for your strap&hellip; make sure Broadcast Heart Rate is on in the WHOOP app (Device Settings). The scan gives up after 25 seconds.</p>';
     }
 
-    el.innerHTML = head + bleNote + readout + workoutBlockHTML() + body + acts + strapInfoLine + foot;
+    el.innerHTML = head + bleNote + readout + workoutBlockHTML() + body + acts + strapInfoLine;
     fillCharts(el);
+    hrDraw();
+    hrChrome();
+    if (!hrr.data || (hrr.following && Date.now() - hrr.fetchedAt >= 1500)) hrFetch(false);
   }
 
   async function loadHeartRate() {
@@ -3128,6 +3599,7 @@
         if (e.target.closest('#wo-stop-btn')) { stopWorkout(); return; }
         if (e.target.closest('#hr-breathe-btn')) { openBreathing(); return; }
       });
+      hrBind(viewHealth);
     }
 
     /* settings panel */

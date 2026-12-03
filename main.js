@@ -1026,6 +1026,15 @@ if (!gotLock) {
     }
   });
 
+  ipcMain.handle('whoop:getHeartRateRange', async (_e, opts) => {
+    try {
+      if (!hrStore) return { error: 'Heart-rate monitor not initialized yet' };
+      return hrStore.queryRange(opts || {});
+    } catch (err) {
+      return { error: String(err) };
+    }
+  });
+
   ipcMain.handle('whoop:getHeartRate', async () => {
     try {
       return await buildHrPayload();
@@ -1161,6 +1170,10 @@ if (!gotLock) {
     const smokeView = viewArg ? viewArg.slice('--view='.length) : null;
     // `--scroll=<px|bottom>` scrolls the content column before the shot, so
     // cards below the fold can be verified on a screen-sized window.
+    // `--hr-range=<preset>` (5m, 1h, 24h, 7d, 30d) sets the heart-rate chart
+    // range after the view click, via the renderer's __setHrRange hook.
+    const hrRangeArg = process.argv.find((a) => a.startsWith('--hr-range='));
+    const smokeHrRange = hrRangeArg ? hrRangeArg.slice('--hr-range='.length) : null;
     const scrollArg = process.argv.find((a) => a.startsWith('--scroll='));
     const smokeScroll = scrollArg ? scrollArg.slice('--scroll='.length) : null;
 
@@ -1174,6 +1187,16 @@ if (!gotLock) {
             await new Promise((resolve) => setTimeout(resolve, 700));
           } catch (err) {
             consoleErrors.push(`view switch failed: ${err}`);
+          }
+        }
+        if (smokeHrRange && /^[a-z0-9]+$/.test(smokeHrRange)) {
+          try {
+            await win.webContents.executeJavaScript(
+              `window.__setHrRange && window.__setHrRange('${smokeHrRange}')`
+            );
+            await new Promise((resolve) => setTimeout(resolve, 1200));
+          } catch (err) {
+            consoleErrors.push(`hr range failed: ${err}`);
           }
         }
         if (smokeScroll && /^(bottom|\d+)$/.test(smokeScroll)) {
@@ -1249,7 +1272,7 @@ if (!gotLock) {
     // minute of samples is not lost on quit.
     app.on('before-quit', () => {
       if (strapFlushTimer) clearInterval(strapFlushTimer);
-      flushStrapSamples().catch(() => {});
+      flushStrapSamples().then(() => hrStore && hrStore.flushRollups()).catch(() => {});
       if (strapBridge) strapBridge.stop();
     });
 

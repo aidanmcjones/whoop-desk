@@ -7,6 +7,7 @@ contextBridge.exposeInMainWorld('whoop', {
   getHistory: (opts) => ipcRenderer.invoke('whoop:getHistory', opts),
   getBackfillStatus: () => ipcRenderer.invoke('whoop:getBackfillStatus'),
   getHeartRate: () => ipcRenderer.invoke('whoop:getHeartRate'),
+  getHeartRateRange: (opts) => ipcRenderer.invoke('whoop:getHeartRateRange', opts),
   recordStrapSamples: (batch) => ipcRenderer.invoke('whoop:recordStrapSamples', batch),
   addStrapSession: (session) => ipcRenderer.invoke('whoop:addStrapSession', session),
   setStrapInfo: (info) => ipcRenderer.invoke('whoop:setStrapInfo', info),

@@ -5,7 +5,7 @@ import path from 'node:path';
 import fsp from 'node:fs/promises';
 import {
   calibrationPoints, fitEnergyModel, estimateBpm,
-  deriveIntervals, workoutPoints, buildSeries, initHrMonitor,
+  deriveIntervals, workoutPoints, buildSeries, initHrMonitor, chooseBucketMs,
 } from './hr-monitor.mjs';
 
 const CYCLE_START = '2026-09-15T04:44:00.000Z';
@@ -407,4 +407,130 @@ test('liveHrv says why it has no number: warming up vs noisy', async () => {
   assert.equal(liveHrv(short, short[short.length - 1].at).reason, 'warming', 'a clean first minute is not "noisy"');
   const broken = clean.map((n, i) => ({ ...n, rr: i % 2 ? [n.rr[0] / 3] : [n.rr[0] * 2] }));
   assert.equal(liveHrv(broken, broken[broken.length - 1].at).reason, 'noisy');
+});
+
+// ---------------------------------------------------------------------------
+// Range queries and minute rollups (synthetic data only)
+// ---------------------------------------------------------------------------
+async function rangeStore(beats, extra = {}) {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'hr-range-'));
+  await fsp.writeFile(path.join(dir, 'hr-samples.json'), JSON.stringify({ measured: beats, ...extra }));
+  return { dir, store: await initHrMonitor({ dataDir: dir }) };
+}
+
+// Beats every stepSec seconds ending at endMs (default: a minute ago);
+// bpm = 60 + (i % 50).
+function synthBeats(count, stepSec = 1, endMs = Math.floor(Date.now() / 60000) * 60000 - 60000) {
+  const start = endMs - count * stepSec * 1000;
+  return Array.from({ length: count }, (_, i) => ({
+    t: new Date(start + i * stepSec * 1000).toISOString(),
+    bpm: 60 + (i % 50),
+  }));
+}
+
+test('chooseBucketMs picks the smallest ladder step within maxPoints', () => {
+  assert.equal(chooseBucketMs(300000, 600), 1000);
+  assert.equal(chooseBucketMs(3600000, 600), 10000);
+  assert.equal(chooseBucketMs(86400000, 600), 300000);
+  assert.equal(chooseBucketMs(30 * 86400000, 600), 7200000);
+  assert.equal(chooseBucketMs(10000 * 86400000, 600), 86400000);
+});
+
+test('queryRange: min/max/avg/n match raw, rollup and raw sources agree', async () => {
+  const beats = synthBeats(3 * 3600);
+  const { store } = await rangeStore(beats);
+  const to = new Date(beats[beats.length - 1].t).getTime() + 1;
+  const r = store.queryRange({ fromMs: to - 3 * 3600000, toMs: to, maxPoints: 50 });
+  assert.ok(r.bucketMs >= 60000);
+  assert.equal(Math.max(...r.measured.map((b) => b.max)), Math.max(...beats.map((b) => b.bpm)));
+  assert.equal(Math.min(...r.measured.map((b) => b.min)), 60);
+  assert.equal(r.measured.reduce((a, b) => a + b.n, 0), beats.length);
+  const mean = beats.reduce((a, b) => a + b.bpm, 0) / beats.length;
+  const wmean = r.measured.reduce((a, b) => a + b.avg * b.n, 0) / beats.length;
+  assert.ok(Math.abs(mean - wmean) < 0.1);
+
+  const short = store.queryRange({ fromMs: to - 120000, toMs: to, maxPoints: 600 });
+  assert.equal(short.bucketMs, 1000);
+  assert.ok(short.measured.every((b) => b.n === 1 && b.min === b.max));
+  assert.equal(short.available.rawFromMs, new Date(beats[0].t).getTime());
+});
+
+test('queryRange: day buckets align to local midnight', async () => {
+  const { store } = await rangeStore(synthBeats(3 * 8640, 10));
+  const to = Date.now();
+  const r = store.queryRange({ fromMs: to - 400 * 86400000, toMs: to, maxPoints: 600 });
+  assert.equal(r.bucketMs, 86400000);
+  assert.ok(r.measured.length >= 3);
+  for (const b of r.measured) {
+    const d = new Date(b.t);
+    assert.equal(d.getHours() + d.getMinutes() + d.getSeconds() + d.getMilliseconds(), 0);
+  }
+  assert.equal(r.measured.reduce((a, b) => a + b.n, 0), 3 * 8640);
+});
+
+test('queryRange: estimated points dropped under measured coverage', async () => {
+  const end = Math.floor(Date.now() / 60000) * 60000 - 600000;
+  const beats = synthBeats(600, 1, end); // covers the last 10 minutes before end
+  const model = { intercept: 35, slope: 16, n: 20, r2: 0.9, rmse: 9 };
+  const origin = end - 180 * 60000;
+  const mk = (min, kj) => ({
+    t: new Date(origin + min * 60000).toISOString(),
+    cycleId: 1, cycleStart: new Date(origin).toISOString(), elapsedMin: min, kilojoules: kj,
+  });
+  // Intervals end at minutes 60 and 120 (no beats) and 175 and 179.5 (beats).
+  const samples = [mk(0, 0), mk(60, 100), mk(120, 200), mk(175, 300), mk(179.5, 330)];
+  const q = { fromMs: origin - 1000, toMs: end + 1000, maxPoints: 600 };
+
+  const { store } = await rangeStore(beats, { samples, model });
+  const r = store.queryRange(q);
+  assert.deepEqual(r.estimated.map((e) => e.t), [origin + 60 * 60000, origin + 120 * 60000]);
+  assert.equal(r.available.estimatedFromMs, origin + 60 * 60000);
+
+  const bare = await rangeStore([], { samples, model });
+  assert.equal(bare.store.queryRange(q).estimated.length, 4);
+});
+
+test('queryRange: bad input returns { error }', async () => {
+  const { store } = await rangeStore([]);
+  for (const bad of [undefined, {}, { fromMs: 5, toMs: 5 }, { fromMs: 9, toMs: 3 }, { fromMs: 'a', toMs: 3 }, { fromMs: NaN, toMs: 3 }]) {
+    assert.ok(store.queryRange(bad).error, JSON.stringify(bad));
+  }
+  const ok = store.queryRange({ fromMs: 0, toMs: 1000, maxPoints: 1e9 });
+  assert.equal(ok.error, undefined);
+  assert.deepEqual(ok.measured, []);
+  assert.equal(ok.available.rawFromMs, null);
+});
+
+test('rollups: backfilled from raw, written to file, corrupt file recovered', async () => {
+  const { dir, store } = await rangeStore(synthBeats(600));
+  assert.ok(store.listRollups().length >= 10);
+  await store.flushRollups();
+  const file = JSON.parse(await fsp.readFile(path.join(dir, 'hr-rollups.json'), 'utf8'));
+  assert.equal(file.length, store.listRollups().length);
+  assert.equal(file.reduce((a, r) => a + r[4], 0), 600);
+
+  for (const junk of ['{not json', '{"a":1}', '[[1,2]]']) {
+    await fsp.writeFile(path.join(dir, 'hr-rollups.json'), junk);
+    const again = await initHrMonitor({ dataDir: dir });
+    assert.equal(again.listRollups().reduce((a, r) => a + r[4], 0), 600);
+  }
+});
+
+test('rollups: updated as beats are recorded, file write throttled to once a minute', async () => {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'hr-roll-'));
+  const store = await initHrMonitor({ dataDir: dir });
+  const base = Math.floor(Date.now() / 60000) * 60000 - 300000;
+  const b = (s, bpm) => ({ t: new Date(base + s * 1000).toISOString(), bpm });
+  await store.recordMeasuredBatch([b(0, 70), b(1, 80)]);
+  await store.recordMeasuredBatch([b(2, 90), b(61, 100)]);
+  const rows = store.listRollups();
+  assert.equal(rows.length, 2);
+  assert.deepEqual(rows[0].slice(2), [70, 90, 3]);
+  assert.equal(rows[0][1], 80);
+  // The second batch landed inside the minute: file still holds the first.
+  const onDisk = JSON.parse(await fsp.readFile(path.join(dir, 'hr-rollups.json'), 'utf8'));
+  assert.equal(onDisk.reduce((a, r) => a + r[4], 0), 2);
+  await store.flushRollups();
+  const after = JSON.parse(await fsp.readFile(path.join(dir, 'hr-rollups.json'), 'utf8'));
+  assert.equal(after.reduce((a, r) => a + r[4], 0), 4);
 });
