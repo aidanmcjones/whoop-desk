@@ -401,12 +401,144 @@ export function buildSeries({ samples, measured, sessions, strapInfo, cycle, wor
   };
 }
 
+
+// -----------------------------------------------------------------------
+// Range queries (any time scale) and minute rollups
+// -----------------------------------------------------------------------
+export const ROLLUP_RETENTION_DAYS = 90;
+const ROLLUP_WRITE_MIN_GAP_MS = 60000;
+const MINUTE = 60000;
+const DAY = 86400000;
+export const BUCKET_LADDER_MS = [
+  1000, 2000, 5000, 10000, 15000, 30000,
+  MINUTE, 2 * MINUTE, 5 * MINUTE, 10 * MINUTE, 15 * MINUTE, 30 * MINUTE,
+  3600000, 2 * 3600000, 3 * 3600000, 6 * 3600000, 12 * 3600000, DAY,
+];
+const DEFAULT_MAX_POINTS = 600;
+
+// Smallest ladder step that keeps the span within maxPoints buckets.
+export function chooseBucketMs(spanMs, maxPoints = DEFAULT_MAX_POINTS) {
+  for (const step of BUCKET_LADDER_MS) {
+    if (spanMs / step <= maxPoints) return step;
+  }
+  return BUCKET_LADDER_MS[BUCKET_LADDER_MS.length - 1];
+}
+
+// First index whose value (read through `get`) is >= x in a sorted array.
+function lowerBound(arr, x, get = (v) => v) {
+  let lo = 0;
+  let hi = arr.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (get(arr[mid]) < x) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+// Local-midnight [start, end) of the day containing ms (DST-safe).
+function localDayBounds(ms) {
+  const d = new Date(ms);
+  const start = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const end = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).getTime();
+  return [start, end];
+}
+
+// Daily buckets align to local midnight; everything else to epoch multiples.
+function bucketStarter(bucketMs) {
+  if (bucketMs >= DAY) {
+    let s = 0;
+    let e = 0;
+    return (ms) => {
+      if (ms < s || ms >= e) [s, e] = localDayBounds(ms);
+      return s;
+    };
+  }
+  return (ms) => Math.floor(ms / bucketMs) * bucketMs;
+}
+
+function bucketEnd(start, bucketMs) {
+  return bucketMs >= DAY ? localDayBounds(start)[1] : start + bucketMs;
+}
+
+// Folds time-ordered rows [t, avg, min, max, n] into buckets.
+function foldBuckets(count, rowAt, bucketMs, fromMs, toMs) {
+  const startOf = bucketStarter(bucketMs);
+  const out = [];
+  let cur = null;
+  let sum = 0;
+  const close = () => {
+    if (cur) {
+      cur.avg = Math.round((sum / cur.n) * 10) / 10;
+      out.push(cur);
+    }
+  };
+  for (let i = 0; i < count; i++) {
+    const r = rowAt(i);
+    if (r[0] < fromMs || r[0] > toMs) continue;
+    const t = startOf(r[0]);
+    if (!cur || cur.t !== t) {
+      close();
+      cur = { t, avg: 0, min: r[2], max: r[3], n: 0 };
+      sum = 0;
+    }
+    sum += r[1] * r[4];
+    cur.n += r[4];
+    if (r[2] < cur.min) cur.min = r[2];
+    if (r[3] > cur.max) cur.max = r[3];
+  }
+  close();
+  return out;
+}
+
+function validRollupRows(parsed) {
+  if (!Array.isArray(parsed)) return null;
+  const rows = [];
+  for (const r of parsed) {
+    if (!Array.isArray(r) || r.length < 5) return null;
+    const [t, avg, min, max, n] = r;
+    if (![t, avg, min, max, n].every(Number.isFinite) || n <= 0) return null;
+    rows.push([t, avg, min, max, n]);
+  }
+  rows.sort((a, b) => a[0] - b[0]);
+  return rows;
+}
+
+// Minute rows from raw beats at index >= startIdx (beats time ordered).
+function rollupsFromRaw(measuredMs, measured, startIdx = 0) {
+  const rows = [];
+  let cur = null;
+  let sum = 0;
+  const close = () => {
+    if (cur) {
+      cur[1] = Math.round((sum / cur[4]) * 100) / 100;
+      rows.push(cur);
+    }
+  };
+  for (let i = startIdx; i < measuredMs.length; i++) {
+    const minute = Math.floor(measuredMs[i] / MINUTE) * MINUTE;
+    const bpm = measured[i].bpm;
+    if (!cur || cur[0] !== minute) {
+      close();
+      cur = [minute, 0, bpm, bpm, 0];
+      sum = 0;
+    }
+    sum += bpm;
+    cur[4] += 1;
+    if (bpm < cur[2]) cur[2] = bpm;
+    if (bpm > cur[3]) cur[3] = bpm;
+  }
+  close();
+  return rows;
+}
+
 // -----------------------------------------------------------------------
 // Persisted store
 // -----------------------------------------------------------------------
 export async function initHrMonitor({ dataDir } = {}) {
   if (!dataDir) throw new Error('initHrMonitor requires a dataDir');
   const filePath = path.join(dataDir, 'hr-samples.json');
+  const rollupPath = path.join(dataDir, 'hr-rollups.json');
   let samples = [];
   let measured = []; // BLE strap broadcast: [{ t, bpm }], truly measured
   let sessions = []; // completed live-workout sessions, newest last
@@ -426,10 +558,111 @@ export async function initHrMonitor({ dataDir } = {}) {
     if (err && err.code !== 'ENOENT') console.error('hr-monitor: could not read store:', err);
   }
 
+  // Parallel numeric timestamps for `measured`, so range queries binary
+  // search numbers instead of parsing ISO strings. Kept in sync with it.
+  let measuredMs = [];
+  {
+    const keyed = measured
+      .map((m) => ({ m, ms: new Date(m && m.t).getTime() }))
+      .filter((x) => Number.isFinite(x.ms) && Number.isFinite(x.m.bpm));
+    let sorted = keyed.length === measured.length;
+    for (let i = 1; sorted && i < keyed.length; i++) if (keyed[i].ms < keyed[i - 1].ms) sorted = false;
+    if (!sorted) {
+      keyed.sort((a, b) => a.ms - b.ms);
+      measured = keyed.map((x) => x.m);
+    }
+    measuredMs = keyed.map((x) => x.ms);
+  }
+
+  // Minute rollups: [[minuteStartMs, avg, min, max, n], ...], time ordered,
+  // always current in memory; the file is written at most once a minute.
+  let rollups = null;
+  let rollupsDirty = false;
+  let lastRollupWrite = 0;
+  try {
+    rollups = validRollupRows(JSON.parse(await fsp.readFile(rollupPath, 'utf8')));
+  } catch (err) {
+    if (err && err.code !== 'ENOENT') console.error('hr-monitor: could not read rollups, rebuilding:', err);
+  }
+  if (!rollups) {
+    rollups = rollupsFromRaw(measuredMs, measured);
+    rollupsDirty = true;
+  } else if (measured.length) {
+    // Catch up on beats recorded after the last rollup write (crash or
+    // restart): recompute from the last stored minute onwards.
+    const lastMin = rollups.length ? rollups[rollups.length - 1][0] : -Infinity;
+    // Only recompute the last stored minute if raw beats cover all of it;
+    // otherwise keep it and roll up just the minutes after it, so a restart
+    // never discards a minute the raw store no longer holds.
+    const rawCoversLast = measuredMs[0] <= lastMin;
+    const idx = lowerBound(measuredMs, rawCoversLast ? lastMin : lastMin + MINUTE);
+    if (idx < measuredMs.length) {
+      if (rawCoversLast) {
+        while (rollups.length && rollups[rollups.length - 1][0] >= lastMin) rollups.pop();
+      }
+      rollups.push(...rollupsFromRaw(measuredMs, measured, idx));
+      rollupsDirty = true;
+    }
+  }
+
+  function pruneRollups() {
+    const cutoff = Date.now() - ROLLUP_RETENTION_DAYS * DAY;
+    if (rollups.length && rollups[0][0] < cutoff) {
+      rollups = rollups.slice(lowerBound(rollups, cutoff, (r) => r[0]));
+      rollupsDirty = true;
+    }
+  }
+
+  function addToRollups(fresh, freshMs) {
+    for (let i = 0; i < fresh.length; i++) {
+      const bpm = fresh[i].bpm;
+      const minute = Math.floor(freshMs[i] / MINUTE) * MINUTE;
+      const last = rollups[rollups.length - 1];
+      if (last && last[0] === minute) {
+        last[1] = Math.round(((last[1] * last[4] + bpm) / (last[4] + 1)) * 100) / 100;
+        last[4] += 1;
+        if (bpm < last[2]) last[2] = bpm;
+        if (bpm > last[3]) last[3] = bpm;
+      } else if (!last || last[0] < minute) {
+        rollups.push([minute, bpm, bpm, bpm, 1]);
+      }
+    }
+    rollupsDirty = true;
+  }
+
+  async function writeRollups(force = false) {
+    if (!rollupsDirty) return false;
+    if (!force && Date.now() - lastRollupWrite < ROLLUP_WRITE_MIN_GAP_MS) return false;
+    pruneRollups();
+    lastRollupWrite = Date.now();
+    rollupsDirty = false;
+    await fsp.mkdir(dataDir, { recursive: true });
+    const tmp = path.join(dataDir, `.hr-rollups.json.${process.pid}.${Date.now()}.tmp`);
+    await fsp.writeFile(tmp, JSON.stringify(rollups), 'utf8');
+    await fsp.rename(tmp, rollupPath);
+    return true;
+  }
+
+  // Estimated intervals are derived from samples; cache on what changes them.
+  let estCache = { samples: null, len: -1, model: null, list: [] };
+  function estimatedIntervals() {
+    if (estCache.samples !== samples || estCache.len !== samples.length || estCache.model !== model) {
+      const list = deriveIntervals(samples, model)
+        .map((i) => ({ t: new Date(i.t).getTime(), bpm: i.bpm }))
+        .filter((i) => Number.isFinite(i.t));
+      estCache = { samples, len: samples.length, model, list };
+    }
+    return estCache.list;
+  }
+
   function prune() {
     const cutoff = Date.now() - RETENTION_DAYS * 86400000;
     samples = samples.filter((s) => new Date(s.t).getTime() >= cutoff);
-    measured = measured.filter((s) => new Date(s.t).getTime() >= cutoff);
+    const idx = lowerBound(measuredMs, cutoff);
+    if (idx > 0) {
+      measured = measured.slice(idx);
+      measuredMs = measuredMs.slice(idx);
+    }
   }
 
   async function persist() {
@@ -537,9 +770,19 @@ export async function initHrMonitor({ dataDir } = {}) {
           .filter((x) => new Date(x.t).getTime() > lastT)
           .sort((a, b) => new Date(a.t) - new Date(b.t));
         if (!fresh.length) return { added: 0 };
-        measured.push(...fresh);
+        const freshMs = fresh.map((x) => new Date(x.t).getTime());
+        for (let i = 0; i < fresh.length; i++) {
+          measured.push(fresh[i]);
+          measuredMs.push(freshMs[i]);
+        }
+        addToRollups(fresh, freshMs);
         prune();
         await persist();
+        try {
+          await writeRollups();
+        } catch (err) {
+          console.error('hr-monitor: rollup write failed:', err);
+        }
         return { added: fresh.length };
       });
     },
@@ -557,6 +800,75 @@ export async function initHrMonitor({ dataDir } = {}) {
       return model;
     },
 
+    // Writes the rollup file now if it has unsaved changes (init, shutdown).
+    flushRollups() {
+      return enqueue(() => writeRollups(true));
+    },
+
+    listRollups() {
+      return rollups.map((r) => r.slice());
+    },
+
+    // Heart rate over any window. Buckets under a minute come from raw
+    // beats, longer ones from the minute rollups (always current in memory).
+    queryRange({ fromMs, toMs, maxPoints } = {}) {
+      if (typeof fromMs !== 'number' || typeof toMs !== 'number'
+        || !Number.isFinite(fromMs) || !Number.isFinite(toMs)) {
+        return { error: 'fromMs and toMs must be finite numbers' };
+      }
+      if (!(fromMs < toMs)) return { error: 'fromMs must be less than toMs' };
+      let mp = Number.isFinite(maxPoints) ? Math.round(maxPoints) : DEFAULT_MAX_POINTS;
+      mp = Math.min(2000, Math.max(50, mp));
+
+      let bucketMs = chooseBucketMs(toMs - fromMs, mp);
+      // Raw beats are kept only RETENTION_DAYS; a fine-grained window that
+      // reaches further back falls back to the minute rollups, so zooming
+      // into an older hour shows minute detail instead of a blank chart.
+      const rawStart = measuredMs.length ? measuredMs[0] : null;
+      if (bucketMs < MINUTE && (rawStart == null || fromMs < rawStart) && rollups.length
+        && rollups[0][0] < (rawStart == null ? toMs : Math.min(toMs, rawStart))) {
+        bucketMs = MINUTE;
+      }
+      let buckets;
+      if (bucketMs < MINUTE) {
+        const lo = lowerBound(measuredMs, fromMs);
+        const hi = lowerBound(measuredMs, toMs + 1);
+        buckets = foldBuckets(hi - lo, (i) => {
+          const bpm = measured[lo + i].bpm;
+          return [measuredMs[lo + i], bpm, bpm, bpm, 1];
+        }, bucketMs, fromMs, toMs);
+      } else {
+        const lo = lowerBound(rollups, fromMs, (r) => r[0]);
+        const hi = lowerBound(rollups, toMs + 1, (r) => r[0]);
+        buckets = foldBuckets(hi - lo, (i) => rollups[lo + i], bucketMs, fromMs, toMs);
+      }
+
+      const estAll = estimatedIntervals();
+      const estimated = [];
+      let bi = 0;
+      for (const e of estAll) {
+        if (e.t < fromMs || e.t > toMs) continue;
+        while (bi < buckets.length && bucketEnd(buckets[bi].t, bucketMs) <= e.t) bi++;
+        const covered = bi < buckets.length && buckets[bi].t <= e.t;
+        if (!covered) estimated.push({ t: e.t, bpm: e.bpm });
+      }
+
+      const rawFrom = measuredMs.length ? measuredMs[0] : null;
+      const rollFrom = rollups.length ? rollups[0][0] : null;
+      return {
+        fromMs,
+        toMs,
+        bucketMs,
+        available: {
+          measuredFromMs: rawFrom == null ? rollFrom : (rollFrom == null ? rawFrom : Math.min(rawFrom, rollFrom)),
+          estimatedFromMs: estAll.length ? estAll[0].t : null,
+          rawFromMs: rawFrom,
+        },
+        measured: buckets,
+        estimated,
+      };
+    },
+
     // Test/debug helper: the raw readings.
     listSamples() {
       return samples.slice();
@@ -565,7 +877,7 @@ export async function initHrMonitor({ dataDir } = {}) {
 }
 
 export default {
-  initHrMonitor, deriveIntervals, workoutPoints, buildSeries,
+  initHrMonitor, chooseBucketMs, BUCKET_LADDER_MS, ROLLUP_RETENTION_DAYS, deriveIntervals, workoutPoints, buildSeries,
   calibrationPoints, fitEnergyModel, estimateBpm,
   rmssd, liveHrv, LIVE_HRV, invertEnergyModel, approxStrain, bucketMeasured, mergeDayPoints,
   RETENTION_DAYS,

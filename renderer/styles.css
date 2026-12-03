@@ -2393,3 +2393,79 @@ button {
   text-transform: none;
   letter-spacing: 0;
 }
+
+/* heart-rate time-scale chart */
+.hr-range-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  margin-top: 16px;
+}
+
+.hr-range-chips,
+.hr-range-zoom {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.hr-range-chip {
+  border: 1px solid var(--hairline);
+  background: var(--surface-raised);
+  color: var(--label);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  padding: 5px 11px;
+  border-radius: var(--radius-pill);
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.hr-range-chip:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.hr-range-chip.active {
+  background: var(--text);
+  border-color: var(--text);
+  color: var(--bg);
+}
+
+.hr-range-sq {
+  min-width: 28px;
+  padding: 5px 0;
+  font-size: 13px;
+  line-height: 1;
+}
+
+.hr-range-now.on {
+  border-color: rgba(255, 77, 77, 0.55);
+  background: rgba(255, 77, 77, 0.14);
+  color: #ffd9d9;
+}
+
+.hr-range-meta {
+  margin: 10px 0 2px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--label);
+  font-variant-numeric: tabular-nums;
+}
+
+.hr-range-chart {
+  cursor: grab;
+  touch-action: pan-y;
+  user-select: none;
+  -webkit-user-select: none;
+  min-height: 300px;
+}
+
+.hr-range-chart.dragging {
+  cursor: grabbing;
+}
