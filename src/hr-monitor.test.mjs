@@ -327,3 +327,84 @@ test('store keeps sessions and strap info across reloads', async () => {
     await fsp.rm(dir, { recursive: true, force: true });
   }
 });
+
+// Synthetic notification streams for liveHrv. One notification per second,
+// like the strap's broadcast. Not real heart data (the repo is public).
+function cleanStream({ seconds = 180, base = 1000, swing = 40, start = 1_000_000 } = {}) {
+  const notes = [];
+  let t = start;
+  let beat = 0;
+  while (t < start + seconds * 1000) {
+    // Respiratory-like alternation: RR swings +/- swing around base.
+    const rr = base + (beat % 2 ? swing : -swing) / 2;
+    beat += 1;
+    t += rr;
+    notes.push({ at: Math.round(t), bpm: Math.round(60000 / base), rr: [rr] });
+  }
+  return notes;
+}
+
+test('liveHrv returns the true RMSSD of a clean stream', async () => {
+  const { liveHrv } = await import('./hr-monitor.mjs');
+  const notes = cleanStream({ swing: 40 });
+  const out = liveHrv(notes, notes[notes.length - 1].at);
+  // successive diffs alternate +40 / -40 -> RMSSD exactly 40
+  assert.equal(out.rmssd, 40);
+  assert.ok(out.coverage > 0.95 && out.coverage < 1.05, 'RR accounts for the elapsed time');
+  assert.equal(out.artifactRate, 0);
+});
+
+test('liveHrv refuses a WHOOP-like broken stream instead of reporting ~700 ms', async () => {
+  const { liveHrv } = await import('./hr-monitor.mjs');
+  // Modeled on a real WHOOP 5.0 capture at ~60 bpm: RR on about one
+  // notification in three, mostly split (~330 ms) or merged (~2100 ms) beats.
+  const pattern = [[1047, 325], [710, 660], [325, 718], [584], null, null,
+    [2142], null, [390], [1039, 471], null, [1670], null, [963, 394, 550], null, [2113]];
+  const notes = [];
+  for (let i = 0; i < 180; i++) {
+    const rr = pattern[i % pattern.length];
+    notes.push({ at: 1_000_000 + i * 1015, bpm: 60, rr: rr || undefined });
+  }
+  const out = liveHrv(notes, notes[notes.length - 1].at);
+  assert.equal(out.rmssd, null, 'no number from a stream this broken');
+  assert.ok(out.artifactRate > 0.4);
+});
+
+test('liveHrv never differences across a gap or a notification without RR', async () => {
+  const { liveHrv } = await import('./hr-monitor.mjs');
+  const notes = cleanStream({ swing: 20 });
+  // Replace every 5th notification's RR with nothing; beats either side are
+  // not consecutive, so no pair may span it.
+  const holed = notes.map((n, i) => (i % 5 === 4 ? { ...n, rr: undefined } : n));
+  const out = liveHrv(holed, holed[holed.length - 1].at, { minCoverage: 0 });
+  assert.equal(out.rmssd, 20, 'only true successive pairs are used');
+  const full = liveHrv(notes, notes[notes.length - 1].at);
+  assert.ok(out.pairs < full.pairs);
+  // A long silence also breaks the chain: two clean halves 10 s apart with a
+  // big level shift must not create a giant difference.
+  const a = cleanStream({ seconds: 90, base: 800, swing: 20 });
+  const b = cleanStream({ seconds: 90, base: 1000, swing: 20, start: a[a.length - 1].at + 10000 });
+  const joined = liveHrv([...a, ...b], b[b.length - 1].at, { minCoverage: 0 });
+  assert.ok(joined.rmssd != null && joined.rmssd <= 25, 'level shift across a gap is ignored');
+});
+
+test('liveHrv needs enough clean pairs and a long enough window', async () => {
+  const { liveHrv } = await import('./hr-monitor.mjs');
+  const short = cleanStream({ seconds: 30 });
+  assert.equal(liveHrv(short, short[short.length - 1].at).rmssd, null, 'under a minute');
+  assert.equal(liveHrv([], 0).rmssd, null);
+  assert.equal(liveHrv(null, 0).rmssd, null);
+  // Old notifications fall out of the window.
+  const old = cleanStream();
+  assert.equal(liveHrv(old, old[old.length - 1].at + 10 * 60000).rmssd, null);
+});
+
+test('liveHrv says why it has no number: warming up vs noisy', async () => {
+  const { liveHrv } = await import('./hr-monitor.mjs');
+  const clean = cleanStream();
+  assert.equal(liveHrv(clean, clean[clean.length - 1].at).reason, 'ok');
+  const short = cleanStream({ seconds: 30 });
+  assert.equal(liveHrv(short, short[short.length - 1].at).reason, 'warming', 'a clean first minute is not "noisy"');
+  const broken = clean.map((n, i) => ({ ...n, rr: i % 2 ? [n.rr[0] / 3] : [n.rr[0] * 2] }));
+  assert.equal(liveHrv(broken, broken[broken.length - 1].at).reason, 'noisy');
+});
