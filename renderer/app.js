@@ -1881,6 +1881,7 @@
     error: null,
     quiet: true,   // the connection is automatic; never surface it as an error
     rmssd: null,
+    hrvReason: null, // 'ok' | 'warming' | 'noisy', from main
     info: null,    // battery / firmware / model, from the helper
   };
   var bleRerenderTimer = null;
@@ -1991,6 +1992,7 @@
     // Main sends null when the RR stream is too noisy for an honest RMSSD;
     // that must clear the number, not leave the last one on screen.
     ble.rmssd = isNum(live.rmssd) ? live.rmssd : null;
+    ble.hrvReason = live.hrvReason || null;
     if (live.info) ble.info = live.info;
     var batteryChanged = !!(ble.info && isNum(ble.info.battery) && ble.info.battery !== prevBattery);
 
@@ -2022,6 +2024,9 @@
       if (ble.lastAt && Date.now() - ble.lastAt > 20000) {
         ble.status = 'disconnected';
         ble.bpm = null;
+        // No beats means no current HRV either; never show a stale one.
+        ble.rmssd = null;
+        ble.hrvReason = null;
         renderStrapSurfaces();
       }
     }, 10000);
@@ -2446,7 +2451,8 @@
       if (infoSrc.rrSupported != null) {
         infoBits.push(!infoSrc.rrSupported ? 'RR intervals: not broadcast'
           : isNum(ble.rmssd) ? 'RR intervals: clean (live HRV on)'
-          : 'RR intervals: too noisy for live HRV');
+          : ble.hrvReason === 'noisy' ? 'RR intervals: too noisy for live HRV'
+          : 'RR intervals: collecting for live HRV');
       }
       if (infoBits.length) strapInfoLine = '<p class="hr-foot hr-strap-info">' + infoBits.join(' &middot; ') + '</p>';
     }

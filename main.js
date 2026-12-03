@@ -471,6 +471,7 @@ if (!gotLock) {
     hrvNotes: [], // recent notifications { at, bpm, rr: ms[] }, for live HRV
     sawRr: false,  // the strap has broadcast RR intervals at least once
     rmssd: null,   // quality-gated; null when the RR stream is too noisy
+    hrvReason: null, // 'ok' | 'warming' | 'noisy', from liveHrv
     info: null,
     battery: null,
     deviceId: null,
@@ -487,6 +488,7 @@ if (!gotLock) {
         bpm: strapLive.bpm,
         lastAt: strapLive.lastAt,
         rmssd: strapLive.rmssd,
+        hrvReason: strapLive.hrvReason,
         battery: strapLive.battery,
         info: strapLive.info,
         deviceName: strapLive.deviceName,
@@ -511,11 +513,14 @@ if (!gotLock) {
   function updateLiveHrv(at) {
     if (!hrMonitorMod || !hrMonitorMod.liveHrv) {
       strapLive.rmssd = null;
+      strapLive.hrvReason = null;
       return;
     }
     const cutoff = at - hrMonitorMod.LIVE_HRV.windowMs;
     while (strapLive.hrvNotes.length && strapLive.hrvNotes[0].at <= cutoff) strapLive.hrvNotes.shift();
-    strapLive.rmssd = hrMonitorMod.liveHrv(strapLive.hrvNotes, at).rmssd;
+    const hrv = hrMonitorMod.liveHrv(strapLive.hrvNotes, at);
+    strapLive.rmssd = hrv.rmssd;
+    strapLive.hrvReason = hrv.reason;
   }
 
   function handleStrapEvent(event) {
@@ -526,6 +531,7 @@ if (!gotLock) {
           strapLive.bpm = null;
           strapLive.hrvNotes = [];
           strapLive.rmssd = null;
+          strapLive.hrvReason = null;
         }
         pushStrap();
         applyTrayTitle();

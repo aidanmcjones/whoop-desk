@@ -398,3 +398,13 @@ test('liveHrv needs enough clean pairs and a long enough window', async () => {
   const old = cleanStream();
   assert.equal(liveHrv(old, old[old.length - 1].at + 10 * 60000).rmssd, null);
 });
+
+test('liveHrv says why it has no number: warming up vs noisy', async () => {
+  const { liveHrv } = await import('./hr-monitor.mjs');
+  const clean = cleanStream();
+  assert.equal(liveHrv(clean, clean[clean.length - 1].at).reason, 'ok');
+  const short = cleanStream({ seconds: 30 });
+  assert.equal(liveHrv(short, short[short.length - 1].at).reason, 'warming', 'a clean first minute is not "noisy"');
+  const broken = clean.map((n, i) => ({ ...n, rr: i % 2 ? [n.rr[0] / 3] : [n.rr[0] * 2] }));
+  assert.equal(liveHrv(broken, broken[broken.length - 1].at).reason, 'noisy');
+});

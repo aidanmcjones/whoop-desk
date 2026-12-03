@@ -116,7 +116,8 @@ export const LIVE_HRV = {
 
 export function liveHrv(notes, now = Date.now(), opts = {}) {
   const o = { ...LIVE_HRV, ...opts };
-  const empty = { rmssd: null, pairs: 0, coverage: 0, artifactRate: null, beats: 0 };
+  // reason: 'ok' | 'warming' (window still too short to judge) | 'noisy'
+  const empty = { rmssd: null, pairs: 0, coverage: 0, artifactRate: null, beats: 0, reason: 'warming' };
   const win = (notes || []).filter((n) => n && Number.isFinite(n.at) && n.at > now - o.windowMs && n.at <= now);
   if (win.length < 2) return empty;
 
@@ -150,11 +151,13 @@ export function liveHrv(notes, now = Date.now(), opts = {}) {
   const span = win[win.length - 1].at - win[0].at;
   const coverage = span > 0 ? rrSum / span : 0;
   const artifactRate = beats ? rejected / beats : null;
-  const out = { rmssd: null, pairs: diffs.length, coverage, artifactRate, beats };
+  const out = { rmssd: null, pairs: diffs.length, coverage, artifactRate, beats, reason: 'warming' };
   if (span < o.minSpanMs) return out;
+  out.reason = 'noisy';
   if (diffs.length < o.minPairs) return out;
   if (coverage < o.minCoverage) return out;
   if (artifactRate == null || artifactRate > o.maxArtifactRate) return out;
+  out.reason = 'ok';
   out.rmssd = Math.round(Math.sqrt(diffs.reduce((s, d) => s + d * d, 0) / diffs.length));
   return out;
 }
