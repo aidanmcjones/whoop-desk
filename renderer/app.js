@@ -2276,7 +2276,7 @@
     { k: '30d', ms: 30 * 86400000 }, { k: '1y', ms: 365 * 86400000 },
   ];
   var HR_MIN_SPAN = 10000;
-  var HR_MAX_SPAN = 400 * 86400000;
+  var HR_MAX_SPAN = 6 * 365 * 86400000; // WHOOP daily history can go back years
   var HR_CYCLE_SPAN = 300 * 86400000; // buckets would be >= 1 day: use WHOOP cycles
   var HR_MAX_POINTS = 600;
   var HR_BUCKETS = [1, 2, 5, 10, 15, 30].map(function (s) { return s * 1000; })
@@ -2355,8 +2355,28 @@
     };
   }
 
+  // Long views need WHOOP's daily history further back than the dashboard
+  // loads (about a month). Pull it once per depth; history may simply be
+  // shorter, so never retry the same depth.
+  function hrEnsureDaily(v) {
+    var span = v.to - v.from;
+    if (span < HR_DAILY_SPAN) return;
+    var days = Math.ceil((Date.now() - v.from) / 86400000) + 2;
+    if (state.dateList.length >= days || hrr.histLoading || (hrr.histTried || 0) >= days) return;
+    hrr.histLoading = true;
+    ensureHistoryFor(days).then(function () {
+      hrr.histLoading = false;
+      hrr.histTried = Math.max(hrr.histTried || 0, days);
+      // Fewer days came back than asked for: the start of WHOOP history is loaded.
+      if (state.dateList.length < days) hrr.histComplete = true;
+      if (hrr.data && hrr.data.mode === 'cycle') hrr.data = hrCycleData(hrView());
+      hrDraw(); hrChrome();
+    }, function () { hrr.histLoading = false; hrr.histTried = Math.max(hrr.histTried || 0, days); });
+  }
+
   function hrFetch(viewChange) {
     var v = hrView();
+    hrEnsureDaily(v);
     if (v.to - v.from > HR_CYCLE_SPAN) {
       hrr.data = hrCycleData(v);
       hrr.fetchedAt = Date.now();
@@ -2443,8 +2463,27 @@
     }
   }
 
+  // Span in words for the card title: "15 min", "24 hours", "30 days", "1 year".
+  function hrSpanWords(ms) {
+    function n(x, one, many) { x = Number(x.toFixed(x < 10 ? 1 : 0)); return x + ' ' + (x === 1 ? one : many); }
+    if (ms < 3600000) return n(ms / 60000, 'min', 'min');
+    if (ms < 2 * 86400000) return n(ms / 3600000, 'hour', 'hours');
+    if (ms < 360 * 86400000) return n(ms / 86400000, 'day', 'days');
+    return n(ms / (365 * 86400000), 'year', 'years');
+  }
+
   function hrTitleText() {
-    return (hrr.following ? 'last ' : '') + hrDur(hrr.spanMs) + (hrr.following ? '' : ' window');
+    return (hrr.following ? 'last ' : '') + hrSpanWords(hrr.spanMs) + (hrr.following ? '' : ' window');
+  }
+
+  // At week scale and beyond, WHOOP's own daily average heart rate is drawn
+  // under the strap line: strap history only exists while the app ran, and
+  // 30-second energy estimates are noise at this zoom.
+  var HR_DAILY_SPAN = 7 * 86400000 - 1;
+  function hrDailyOverlay(v) {
+    var d = hrr.data;
+    if (!d || d.mode !== 'strap' || v.to - v.from < HR_DAILY_SPAN) return [];
+    return hrCycleData(v).res.measured;
   }
 
   function hrStartLabel(ms, span) {
@@ -2524,7 +2563,9 @@
       });
     }
     var av = res.available || {};
-    var start = d.mode === 'cycle' ? av.measuredFromMs
+    // For WHOOP daily data, only mark a start once the real beginning of the
+    // history is loaded; otherwise the earliest loaded day is not the first.
+    var start = d.mode === 'cycle' ? (hrr.histComplete ? av.measuredFromMs : null)
       : (bucket < 60000 && av.rawFromMs ? av.rawFromMs : av.measuredFromMs);
     return {
       mode: d.mode, bucket: bucket, measured: measured,
@@ -2547,14 +2588,17 @@
     var measured = [], est = [];
     if (s) {
       measured = s.measured.filter(function (m) { return m.t + s.bucket >= v.from && m.t <= v.to; });
-      est = s.estimated.filter(function (e) { return e.t >= v.from - 60000 && e.t <= v.to + 60000; });
+      est = span >= HR_DAILY_SPAN ? []
+        : s.estimated.filter(function (e) { return e.t >= v.from - 60000 && e.t <= v.to + 60000; });
     }
+    var daily = hrDailyOverlay(v);
 
     var lo = Infinity, hi = -Infinity;
     measured.forEach(function (m) {
       lo = Math.min(lo, isNum(m.min) ? m.min : m.avg); hi = Math.max(hi, isNum(m.max) ? m.max : m.avg);
     });
     est.forEach(function (e) { lo = Math.min(lo, e.bpm); hi = Math.max(hi, e.bpm); });
+    daily.forEach(function (c) { lo = Math.min(lo, c.avg); hi = Math.max(hi, c.avg); });
     if (!(hi >= lo)) { lo = 50; hi = 110; }
     var pad = (hi - lo) * 0.14 || 6;
     var yMin = Math.max(0, lo - pad), yMax = hi + pad;
@@ -2589,12 +2633,28 @@
           (g.padT + g.plotH) + '" stroke="' + C.disabled + '" stroke-width="1" stroke-dasharray="3,3" />';
       }
       if (x1 - g.padL > 150) {
-        out += txt((g.padL + x1) / 2, g.padT + 16, 'No strap data before ' + hrStartLabel(s.startMs, span),
+        out += txt((g.padL + x1) / 2, g.padT + 16, (s.mode === 'cycle' ? 'No WHOOP history before ' : 'No strap data before ') +
+          hrStartLabel(s.startMs, span),
           { size: 10, weight: 600, fill: C.secondary });
       }
     }
 
+    // WHOOP daily average (drawn first so the strap line sits on top).
+    if (daily.length) {
+      var dpts = daily.map(function (c) { return [xFor(c.t + 43200000), yFor(c.avg)]; });
+      if (dpts.length > 1) {
+        out += '<path d="' + hrPath(dpts) + '" fill="none" stroke="' + C.sleep +
+          '" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" opacity="0.85" />';
+      }
+      dpts.forEach(function (pt) {
+        out += '<circle cx="' + pt[0].toFixed(1) + '" cy="' + pt[1].toFixed(1) + '" r="3" fill="' + C.sleep +
+          '" stroke="' + C.surface + '" stroke-width="1.2" />';
+      });
+    }
+
     if (s) {
+      // WHOOP daily history is blue everywhere; strap beats are red.
+      var lineC = s.mode === 'cycle' ? C.sleep : C.red;
       var gap = s.bucket * 2.5;
       var half = s.bucket > 1000 ? s.bucket / 2 : 0;
       var segs = [], cur = [], prev = null;
@@ -2609,18 +2669,18 @@
           var m0 = seg[0], x0 = xFor(m0.t + half);
           if (s.bucket > 1000) {
             out += '<line x1="' + x0.toFixed(1) + '" y1="' + yFor(m0.max).toFixed(1) + '" x2="' + x0.toFixed(1) +
-              '" y2="' + yFor(m0.min).toFixed(1) + '" stroke="' + C.red + '" stroke-width="3" opacity="0.3" />';
+              '" y2="' + yFor(m0.min).toFixed(1) + '" stroke="' + lineC + '" stroke-width="3" opacity="0.3" />';
           }
-          out += '<circle cx="' + x0.toFixed(1) + '" cy="' + yFor(m0.avg).toFixed(1) + '" r="2.6" fill="' + C.red + '" />';
+          out += '<circle cx="' + x0.toFixed(1) + '" cy="' + yFor(m0.avg).toFixed(1) + '" r="2.6" fill="' + lineC + '" />';
           return;
         }
         if (s.bucket > 1000) {
           var top = seg.map(function (m) { return [xFor(m.t + half), yFor(isNum(m.max) ? m.max : m.avg)]; });
           var bot = seg.map(function (m) { return [xFor(m.t + half), yFor(isNum(m.min) ? m.min : m.avg)]; }).reverse();
-          out += '<path d="' + hrPath(top.concat(bot)) + ' Z" fill="' + C.red + '" opacity="0.14" />';
+          out += '<path d="' + hrPath(top.concat(bot)) + ' Z" fill="' + lineC + '" opacity="0.14" />';
         }
         out += '<path d="' + hrPath(seg.map(function (m) { return [xFor(m.t + half), yFor(m.avg)]; })) +
-          '" fill="none" stroke="' + C.red + '" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />';
+          '" fill="none" stroke="' + lineC + '" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />';
       });
 
       // estimated: dashed link + zone-colored dots
@@ -2653,7 +2713,7 @@
     if (!s) {
       out += txt(g.padL + g.plotW / 2, g.padT + g.plotH / 2, hrr.data && hrr.data.error
         ? 'Heart-rate history is unavailable' : 'Loading heart-rate history…', { size: 12, weight: 600, fill: C.secondary });
-    } else if (!measured.length && !est.length) {
+    } else if (!measured.length && !est.length && !daily.length) {
       out += txt(g.padL + g.plotW / 2, g.padT + g.plotH / 2 + 4, 'No heart-rate data in this range',
         { size: 12, weight: 600, fill: C.secondary });
     }
@@ -2691,14 +2751,19 @@
     } else {
       parts.push('Red line is measured by your strap' +
         (s.bucket > 1000 ? ', with a band for the min&ndash;max in each ' + hrDur(s.bucket) + ' bucket' : '') + '.');
-      if (s.estimated.length) {
+      if (hrDailyOverlay(v).length) {
+        parts.push('Blue line is WHOOP&rsquo;s daily average heart rate.');
+      }
+      if (s.estimated.length && span < HR_DAILY_SPAN) {
         var m = state.heartRate && state.heartRate.model;
         parts.push('Colored dots are estimated from energy burn' +
           (m && isNum(m.n) ? ' (fitted to ' + fmtInt(m.n) + ' sessions, typical error &plusmn;' + fmt(m.rmse, 0) + ' bpm)' : '') + '.');
       }
       if (hrr.following) parts.push('Updating live.');
     }
-    if (s.startMs && s.startMs > v.from) parts.push('No strap data before ' + hrStartLabel(s.startMs, span) + '.');
+    if (s.startMs && s.startMs > v.from) {
+      parts.push((d.mode === 'cycle' ? 'No WHOOP history before ' : 'No strap data before ') + hrStartLabel(s.startMs, span) + '.');
+    }
     return parts.join(' ');
   }
 
