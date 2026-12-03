@@ -980,17 +980,20 @@
 
   // Fetches a wider history window via getHistory({days}) if fewer than
   // `days` are currently indexed, preserving the selected day.
+  // Resolves true once the history is loaded (or already was), false on a
+  // failed fetch, so callers can tell "history is shorter" from "fetch failed".
   async function ensureHistoryFor(days) {
-    if (!isNum(days) || days <= 0) return;
-    if (state.dateList.length >= days) return;
+    if (!isNum(days) || days <= 0) return true;
+    if (state.dateList.length >= days) return true;
     var res = await callApi('getHistory', [{ days: days }], mockGetHistory);
-    if (!res || res.error) return;
+    if (!res || res.error) return false;
     var prevSelectedDate = state.dateList[state.selectedIndex];
     mergeHistory(res);
     if (prevSelectedDate) {
       var idx = state.dateList.indexOf(prevSelectedDate);
       if (idx >= 0) state.selectedIndex = idx;
     }
+    return true;
   }
 
   /* ---------------- shared card fragments ---------------- */
@@ -2363,15 +2366,17 @@
     if (span < HR_DAILY_SPAN) return;
     var days = Math.ceil((Date.now() - v.from) / 86400000) + 2;
     if (state.dateList.length >= days || hrr.histLoading || (hrr.histTried || 0) >= days) return;
+    if (hrr.histRetryAt && Date.now() < hrr.histRetryAt) return;
     hrr.histLoading = true;
-    ensureHistoryFor(days).then(function () {
+    ensureHistoryFor(days).then(function (ok) {
       hrr.histLoading = false;
+      if (!ok) { hrr.histRetryAt = Date.now() + 30000; return; } // transient failure: retry in 30 s
       hrr.histTried = Math.max(hrr.histTried || 0, days);
       // Fewer days came back than asked for: the start of WHOOP history is loaded.
       if (state.dateList.length < days) hrr.histComplete = true;
       if (hrr.data && hrr.data.mode === 'cycle') hrr.data = hrCycleData(hrView());
       hrDraw(); hrChrome();
-    }, function () { hrr.histLoading = false; hrr.histTried = Math.max(hrr.histTried || 0, days); });
+    }, function () { hrr.histLoading = false; hrr.histRetryAt = Date.now() + 30000; });
   }
 
   function hrFetch(viewChange) {

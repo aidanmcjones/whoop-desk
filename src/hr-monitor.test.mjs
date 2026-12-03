@@ -534,3 +534,20 @@ test('rollups: updated as beats are recorded, file write throttled to once a min
   const after = JSON.parse(await fsp.readFile(path.join(dir, 'hr-rollups.json'), 'utf8'));
   assert.equal(after.reduce((a, r) => a + r[4], 0), 4);
 });
+
+test('queryRange: a fine window older than raw retention falls back to minute rollups', async () => {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'hr-range-'));
+  // Minute rollups from 5 days ago (raw beats for that time are long pruned).
+  const oldStart = Math.floor((Date.now() - 5 * 86400000) / 60000) * 60000;
+  const old = Array.from({ length: 60 }, (_, i) => [oldStart + i * 60000, 70 + (i % 5), 65, 80 + (i % 5), 60]);
+  await fsp.writeFile(path.join(dir, 'hr-rollups.json'), JSON.stringify(old));
+  await fsp.writeFile(path.join(dir, 'hr-samples.json'), JSON.stringify({ measured: synthBeats(600) }));
+  const store = await initHrMonitor({ dataDir: dir });
+  const r = store.queryRange({ fromMs: oldStart, toMs: oldStart + 3600000, maxPoints: 600 });
+  assert.equal(r.bucketMs, 60000, 'minute resolution, not an empty 10 s query');
+  assert.equal(r.measured.length, 60);
+  assert.equal(Math.max(...r.measured.map((b) => b.max)), 84);
+  // Inside raw retention the fine resolution is unchanged.
+  const to = Math.floor(Date.now() / 60000) * 60000 - 60000;
+  assert.equal(store.queryRange({ fromMs: to - 120000, toMs: to, maxPoints: 600 }).bucketMs, 1000);
+});

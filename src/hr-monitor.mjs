@@ -591,9 +591,15 @@ export async function initHrMonitor({ dataDir } = {}) {
     // Catch up on beats recorded after the last rollup write (crash or
     // restart): recompute from the last stored minute onwards.
     const lastMin = rollups.length ? rollups[rollups.length - 1][0] : -Infinity;
-    const idx = lowerBound(measuredMs, lastMin);
+    // Only recompute the last stored minute if raw beats cover all of it;
+    // otherwise keep it and roll up just the minutes after it, so a restart
+    // never discards a minute the raw store no longer holds.
+    const rawCoversLast = measuredMs[0] <= lastMin;
+    const idx = lowerBound(measuredMs, rawCoversLast ? lastMin : lastMin + MINUTE);
     if (idx < measuredMs.length) {
-      while (rollups.length && rollups[rollups.length - 1][0] >= lastMin) rollups.pop();
+      if (rawCoversLast) {
+        while (rollups.length && rollups[rollups.length - 1][0] >= lastMin) rollups.pop();
+      }
       rollups.push(...rollupsFromRaw(measuredMs, measured, idx));
       rollupsDirty = true;
     }
@@ -814,7 +820,15 @@ export async function initHrMonitor({ dataDir } = {}) {
       let mp = Number.isFinite(maxPoints) ? Math.round(maxPoints) : DEFAULT_MAX_POINTS;
       mp = Math.min(2000, Math.max(50, mp));
 
-      const bucketMs = chooseBucketMs(toMs - fromMs, mp);
+      let bucketMs = chooseBucketMs(toMs - fromMs, mp);
+      // Raw beats are kept only RETENTION_DAYS; a fine-grained window that
+      // reaches further back falls back to the minute rollups, so zooming
+      // into an older hour shows minute detail instead of a blank chart.
+      const rawStart = measuredMs.length ? measuredMs[0] : null;
+      if (bucketMs < MINUTE && (rawStart == null || fromMs < rawStart) && rollups.length
+        && rollups[0][0] < (rawStart == null ? toMs : Math.min(toMs, rawStart))) {
+        bucketMs = MINUTE;
+      }
       let buckets;
       if (bucketMs < MINUTE) {
         const lo = lowerBound(measuredMs, fromMs);
